@@ -1,0 +1,490 @@
+import AppKit
+import SwiftUI
+
+// Native window UI for PoE2 一鍵繁中 — no browser, no local HTTP server.
+// Resolves tool root as the folder that contains this .app, then runs:
+//   runtime/node apply.mjs --restore | --play
+
+@main
+struct PoE2LauncherApp: App {
+  @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
+
+  var body: some Scene {
+    WindowGroup {
+      ContentView()
+        .frame(minWidth: 480, idealWidth: 520, minHeight: 560, idealHeight: 640)
+    }
+    .windowStyle(.titleBar)
+    .windowResizability(.contentSize)
+    .defaultSize(width: 520, height: 640)
+    .commands {
+      CommandGroup(replacing: .newItem) {}
+    }
+  }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+  func applicationDidFinishLaunching(_ notification: Notification) {
+    NSApp.setActivationPolicy(.regular)
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
+  func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+    true
+  }
+}
+
+enum LauncherAction: String {
+  case restore
+  case play
+
+  var flag: String {
+    switch self {
+    case .restore: return "--restore"
+    case .play: return "--play"
+    }
+  }
+
+  var label: String {
+    switch self {
+    case .restore: return "還原啟動"
+    case .play: return "繁中啟動"
+    }
+  }
+}
+
+enum RunState: Equatable {
+  case idle
+  case running(String)
+  case ok(String)
+  case err(String)
+}
+
+struct LogLine: Identifiable, Equatable {
+  let id = UUID()
+  let text: String
+  let isError: Bool
+}
+
+@MainActor
+final class LauncherModel: ObservableObject {
+  @Published var status: RunState = .idle
+  @Published var lines: [LogLine] = []
+  @Published private(set) var isRunning = false
+
+  private var process: Process?
+  private let maxLines = 400
+
+  private var toolRoot: URL? {
+    // Prefer: folder containing PoE2一鍵繁中啟動器.app
+    let bundleURL = Bundle.main.bundleURL
+    if bundleURL.pathExtension == "app" {
+      let candidate = bundleURL.deletingLastPathComponent()
+      if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("apply.mjs").path) {
+        return candidate
+      }
+    }
+    // Dev / swiftc without bundle: walk up from executable
+    let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    var dir = exe.deletingLastPathComponent()
+    for _ in 0..<6 {
+      let apply = dir.appendingPathComponent("apply.mjs")
+      let node = dir.appendingPathComponent("runtime/node")
+      if FileManager.default.fileExists(atPath: apply.path),
+         FileManager.default.fileExists(atPath: node.path) {
+        return dir
+      }
+      dir = dir.deletingLastPathComponent()
+    }
+    return nil
+  }
+
+  func clearQuarantine(at root: URL) {
+    let names = [
+      "啟動器.command",
+      "繁中遊玩.command",
+      "還原並啟動.command",
+      "更新工具.command",
+      "runtime/node",
+      "lib/ggpk-fileops",
+      "PoE2一鍵繁中啟動器.app",
+    ]
+    for name in names {
+      let path = root.appendingPathComponent(name).path
+      let task = Process()
+      task.executableURL = URL(fileURLWithPath: "/usr/bin/xattr")
+      task.arguments = ["-dr", "com.apple.quarantine", path]
+      task.standardOutput = FileHandle.nullDevice
+      task.standardError = FileHandle.nullDevice
+      try? task.run()
+      task.waitUntilExit()
+    }
+  }
+
+  func run(_ action: LauncherAction) {
+    guard !isRunning else { return }
+
+    guard let root = toolRoot else {
+      lines = [LogLine(text: "找不到工具資料夾（apply.mjs / runtime/node）。請把本 App 放在工具資料夾內再開啟。", isError: true)]
+      status = .err("缺少工具檔案")
+      return
+    }
+
+    let nodeURL = root.appendingPathComponent("runtime/node")
+    let applyURL = root.appendingPathComponent("apply.mjs")
+    guard FileManager.default.isExecutableFile(atPath: nodeURL.path),
+          FileManager.default.fileExists(atPath: applyURL.path) else {
+      lines = [LogLine(text: "缺少 runtime/node 或 apply.mjs，請重新解壓縮整個資料夾。", isError: true)]
+      status = .err("缺少程式檔案")
+      return
+    }
+
+    clearQuarantine(at: root)
+
+    lines = []
+    isRunning = true
+    status = .running(action.label)
+    append("—— 開始：\(action.label)（apply.mjs \(action.flag)）——", isError: false)
+
+    let process = Process()
+    process.executableURL = nodeURL
+    process.arguments = [applyURL.path, action.flag]
+    process.currentDirectoryURL = root
+    var env = ProcessInfo.processInfo.environment
+    if env["LANG"] == nil || env["LANG"]?.isEmpty == true {
+      env["LANG"] = "zh_TW.UTF-8"
+    }
+    process.environment = env
+
+    let pipe = Pipe()
+    process.standardOutput = pipe
+    process.standardError = pipe
+    process.standardInput = FileHandle.nullDevice
+
+    let handle = pipe.fileHandleForReading
+    handle.readabilityHandler = { [weak self] fileHandle in
+      let data = fileHandle.availableData
+      if data.isEmpty {
+        fileHandle.readabilityHandler = nil
+        return
+      }
+      guard let text = String(data: data, encoding: .utf8) else { return }
+      Task { @MainActor in
+        self?.ingestChunk(text)
+      }
+    }
+
+    process.terminationHandler = { [weak self] proc in
+      Task { @MainActor in
+        self?.finish(action: action, exitCode: Int(proc.terminationStatus))
+      }
+    }
+
+    self.process = process
+    do {
+      try process.run()
+    } catch {
+      handle.readabilityHandler = nil
+      self.process = nil
+      isRunning = false
+      append("無法啟動：\(error.localizedDescription)", isError: true)
+      status = .err("無法啟動")
+    }
+  }
+
+  private var leftover = ""
+
+  private func ingestChunk(_ text: String) {
+    leftover += text
+    let parts = leftover.split(separator: "\n", omittingEmptySubsequences: false)
+    if let last = parts.last, !leftover.hasSuffix("\n") {
+      leftover = String(last)
+      for part in parts.dropLast() {
+        let line = String(part).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+        if !line.isEmpty { append(line, isError: false) }
+      }
+    } else {
+      leftover = ""
+      for part in parts {
+        let line = String(part).trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+        if !line.isEmpty { append(line, isError: false) }
+      }
+    }
+  }
+
+  private func finish(action: LauncherAction, exitCode: Int) {
+    if !leftover.isEmpty {
+      append(leftover.trimmingCharacters(in: CharacterSet(charactersIn: "\r")), isError: exitCode != 0)
+      leftover = ""
+    }
+    process = nil
+    isRunning = false
+    if exitCode == 0 {
+      append("—— 完成：\(action.label) ——", isError: false)
+      status = .ok("完成：\(action.label)")
+    } else {
+      append("—— 結束（代碼 \(exitCode)）：\(action.label) ——", isError: true)
+      status = .err("失敗：\(action.label)（代碼 \(exitCode)）")
+    }
+  }
+
+  private func append(_ text: String, isError: Bool) {
+    lines.append(LogLine(text: text, isError: isError))
+    if lines.count > maxLines {
+      lines.removeFirst(lines.count - maxLines)
+    }
+  }
+}
+
+struct ContentView: View {
+  @StateObject private var model = LauncherModel()
+
+  private let ink = Color(red: 0x14 / 255, green: 0x35 / 255, blue: 0x2f / 255)
+  private let inkSoft = Color(red: 0x2a / 255, green: 0x53 / 255, blue: 0x4a / 255)
+  private let jade = Color(red: 0x1f / 255, green: 0x6b / 255, blue: 0x5a / 255)
+  private let jadeBright = Color(red: 0x2a / 255, green: 0x8f / 255, blue: 0x76 / 255)
+  private let brass = Color(red: 0xb8 / 255, green: 0x89 / 255, blue: 0x3d / 255)
+  private let brassDeep = Color(red: 0x8f / 255, green: 0x6a / 255, blue: 0x2a / 255)
+  private let mist = Color(red: 0xe8 / 255, green: 0xf0 / 255, blue: 0xea / 255)
+  private let mistDeep = Color(red: 0xc5 / 255, green: 0xd6 / 255, blue: 0xcb / 255)
+  private let danger = Color(red: 0x8a / 255, green: 0x4a / 255, blue: 0x3a / 255)
+
+  var body: some View {
+    ZStack {
+      background
+      VStack(spacing: 22) {
+        brand
+        actions
+        statusRow
+        logPanel
+        footer
+      }
+      .padding(.horizontal, 28)
+      .padding(.vertical, 28)
+    }
+  }
+
+  private var background: some View {
+    LinearGradient(
+      colors: [
+        Color(red: 0xf4 / 255, green: 0xf7 / 255, blue: 0xf3 / 255),
+        mist,
+        mistDeep,
+      ],
+      startPoint: .topLeading,
+      endPoint: .bottomTrailing
+    )
+    .ignoresSafeArea()
+    .overlay {
+      RadialGradient(
+        colors: [jadeBright.opacity(0.18), .clear],
+        center: .topLeading,
+        startRadius: 20,
+        endRadius: 420
+      )
+      .ignoresSafeArea()
+    }
+    .overlay {
+      RadialGradient(
+        colors: [brass.opacity(0.12), .clear],
+        center: .topTrailing,
+        startRadius: 10,
+        endRadius: 360
+      )
+      .ignoresSafeArea()
+    }
+  }
+
+  private var brand: some View {
+    VStack(spacing: 10) {
+      Circle()
+        .fill(
+          LinearGradient(colors: [jadeBright, jade], startPoint: .topLeading, endPoint: .bottomTrailing)
+        )
+        .frame(width: 48, height: 48)
+        .overlay(
+          Circle().stroke(brass.opacity(0.55), lineWidth: 1.5)
+        )
+        .shadow(color: jade.opacity(0.28), radius: 10, y: 4)
+
+      Text("PoE2 一鍵繁中")
+        .font(.system(size: 34, weight: .bold, design: .serif))
+        .foregroundStyle(ink)
+        .multilineTextAlignment(.center)
+
+      Text("Mac · 篩選器安全版")
+        .font(.system(size: 12, weight: .semibold, design: .serif).italic())
+        .tracking(3)
+        .foregroundStyle(brassDeep)
+
+      Text("關閉遊戲與官方啟動器後，選擇一項操作。會執行與「還原並啟動」「繁中遊玩」相同的真實流程。")
+        .font(.system(size: 13))
+        .foregroundStyle(inkSoft)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.top, 4)
+        .frame(maxWidth: 420)
+    }
+  }
+
+  private var actions: some View {
+    HStack(spacing: 12) {
+      Button {
+        model.run(.restore)
+      } label: {
+        Text("還原啟動")
+          .font(.system(size: 15, weight: .bold))
+          .tracking(1.2)
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 14)
+      }
+      .buttonStyle(RestoreButtonStyle(ink: ink, disabled: model.isRunning))
+      .disabled(model.isRunning)
+
+      Button {
+        model.run(.play)
+      } label: {
+        Text("繁中啟動")
+          .font(.system(size: 15, weight: .bold))
+          .tracking(1.2)
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 14)
+      }
+      .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
+      .disabled(model.isRunning)
+    }
+  }
+
+  private var statusRow: some View {
+    HStack(spacing: 8) {
+      Circle()
+        .fill(statusColor)
+        .frame(width: 8, height: 8)
+        .shadow(color: statusColor.opacity(0.45), radius: model.isRunning ? 4 : 0)
+      Text(statusText)
+        .font(.system(size: 13))
+        .foregroundStyle(inkSoft)
+    }
+  }
+
+  private var statusText: String {
+    switch model.status {
+    case .idle: return "就緒 — 請選擇一項操作"
+    case .running(let label): return "執行中：\(label)"
+    case .ok(let text): return text
+    case .err(let text): return text
+    }
+  }
+
+  private var statusColor: Color {
+    switch model.status {
+    case .idle: return mistDeep
+    case .running: return brass
+    case .ok: return jade
+    case .err: return danger
+    }
+  }
+
+  private var logPanel: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text("執行日誌")
+          .font(.system(size: 11, weight: .semibold))
+          .tracking(1.5)
+          .foregroundStyle(inkSoft)
+        Spacer()
+        Text("本機 · 不連外網")
+          .font(.system(size: 11))
+          .foregroundStyle(inkSoft.opacity(0.8))
+      }
+
+      ScrollViewReader { proxy in
+        ScrollView {
+          LazyVStack(alignment: .leading, spacing: 3) {
+            if model.lines.isEmpty {
+              Text("尚未執行。日誌會顯示在這裡。")
+                .foregroundStyle(inkSoft.opacity(0.7))
+            }
+            ForEach(model.lines) { line in
+              Text(line.text)
+                .foregroundStyle(line.isError ? danger : ink)
+                .id(line.id)
+            }
+          }
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .font(.system(size: 11, design: .monospaced))
+          .textSelection(.enabled)
+          .padding(12)
+        }
+        .frame(minHeight: 180, idealHeight: 220, maxHeight: 280)
+        .background(ink.opacity(0.05))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+          RoundedRectangle(cornerRadius: 14, style: .continuous)
+            .stroke(ink.opacity(0.12), lineWidth: 1)
+        )
+        .onChange(of: model.lines.count) { _ in
+          if let last = model.lines.last {
+            withAnimation(.easeOut(duration: 0.15)) {
+              proxy.scrollTo(last.id, anchor: .bottom)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  private var footer: some View {
+    Text("亦可雙擊「還原並啟動.command」／「繁中遊玩.command」。關閉本視窗即結束啟動器。")
+      .font(.system(size: 11))
+      .foregroundStyle(inkSoft.opacity(0.75))
+      .multilineTextAlignment(.center)
+  }
+}
+
+struct RestoreButtonStyle: ButtonStyle {
+  let ink: Color
+  let disabled: Bool
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .foregroundStyle(ink)
+      .background(
+        RoundedRectangle(cornerRadius: 999, style: .continuous)
+          .fill(Color.white.opacity(0.45))
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 999, style: .continuous)
+          .stroke(ink.opacity(0.12), lineWidth: 1)
+      )
+      .shadow(color: ink.opacity(0.1), radius: configuration.isPressed ? 4 : 12, y: 6)
+      .opacity(disabled ? 0.45 : 1)
+      .scaleEffect(configuration.isPressed && !disabled ? 0.98 : 1)
+      .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+  }
+}
+
+struct PlayButtonStyle: ButtonStyle {
+  let brass: Color
+  let brassDeep: Color
+  let disabled: Bool
+
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .foregroundStyle(Color(red: 1, green: 0.97, blue: 0.92))
+      .background(
+        RoundedRectangle(cornerRadius: 999, style: .continuous)
+          .fill(
+            LinearGradient(
+              colors: [brassDeep, brass, Color(red: 0xd4 / 255, green: 0xa8 / 255, blue: 0x4f / 255)],
+              startPoint: .leading,
+              endPoint: .trailing
+            )
+          )
+      )
+      .shadow(color: brassDeep.opacity(0.3), radius: configuration.isPressed ? 4 : 12, y: 6)
+      .opacity(disabled ? 0.45 : 1)
+      .scaleEffect(configuration.isPressed && !disabled ? 0.98 : 1)
+      .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+  }
+}

@@ -1,0 +1,16 @@
+1.0.5-english-slot-filter-safe
+
+Default mode: english-slot-filter-safe
+- Launch: --language=en-US
+- Redirect Traditional Chinese onto English UI tables only
+- Preserve English filter/trade name tables:
+  baseitemtypes.datcl64  (BaseType)
+  itemclasses.datcl64    (Class)
+  mods.datcl64           (HasExplicitMod)
+  words.datcl64          (unique name Words)
+
+Alternate: --mode japanese-slot (ja-JP; market may show Japanese)
+
+Fork: https://github.com/vanterx-re/poe2-mac-zh-hant
+Based on upstream poe2-mac-zh-hant @ 9073520 + local filter-safe work.
+Updater disabled by default (do not pull upstream Releases over this tree).

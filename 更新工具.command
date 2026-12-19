@@ -1,11 +1,19 @@
 #!/bin/zsh
 
-# 從 GitHub Releases 下載最新版，就地更新本資料夾的工具檔。
-# 只有執行本檔時才會連網；只會新增或覆蓋新版內含的檔案，不刪除、不搬移其他檔案。
-# POE2_ZH_UPDATE_URL 可覆寫下載網址（僅供測試）。
+# 本 fork（vanterx-re/poe2-mac-zh-hant · english-slot-filter-safe）預設停用自動更新。
+# 舊版會從上游 ppp753951555/poe2-mac-zh-hant 的 Releases 下載 ZIP 並就地覆蓋，
+# 會清掉本機篩選器安全邏輯與原生啟動器，且無摘要／簽章驗證。
+#
+# 請改從本 fork 的 Releases 手動下載完整 ZIP：
+#   https://github.com/vanterx-re/poe2-mac-zh-hant/releases
+# 進階覆寫（僅測試，風險自負）：
+#   POE2_ZH_UPDATE_URL='https://github.com/vanterx-re/poe2-mac-zh-hant/releases/latest/download/PoE2-Mac-ZhHant.zip' \
+#     POE2_ZH_UPDATE_ALLOW=1 ./更新工具.command
 
 script_dir=${0:A:h}
-update_url=${POE2_ZH_UPDATE_URL:-https://github.com/ppp753951555/poe2-mac-zh-hant/releases/latest/download/PoE2-Mac-ZhHant.zip}
+fork_releases='https://github.com/vanterx-re/poe2-mac-zh-hant/releases'
+default_url='https://github.com/vanterx-re/poe2-mac-zh-hant/releases/latest/download/PoE2-Mac-ZhHant.zip'
+update_url=${POE2_ZH_UPDATE_URL:-$default_url}
 
 work_dir=''
 staged_files=()
@@ -23,12 +31,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM HUP
 
-# 解除本工具 5 個會被執行的檔案的下載隔離標記（明確路徑、非遞迴、失敗一律略過）。
+# 解除本工具會被執行的檔案的下載隔離標記（明確路徑、非遞迴、失敗一律略過）。
 clear_quarantine() {
   local f
   for f in \
     "$script_dir/繁中遊玩.command" \
     "$script_dir/還原並啟動.command" \
+    "$script_dir/啟動器.command" \
     "$script_dir/更新工具.command" \
     "$script_dir/runtime/node" \
     "$script_dir/lib/ggpk-fileops"; do
@@ -56,11 +65,25 @@ main() {
     return 1
   fi
 
-  # 使用者可能先核准開啟本檔：一進來就解除同一包內附程式的隔離標記，之後不論走哪條路徑結束都已處理。
   clear_quarantine
 
+  # 預設停用：避免誤連上游或未經驗證的 ZIP 覆蓋本 fork 邏輯。
+  if [[ "${POE2_ZH_UPDATE_ALLOW:-}" != 1 ]]; then
+    print -u2 -- '已停用自動更新（english-slot-filter-safe fork）。'
+    print -u2 -- "請至本 fork Releases 手動下載完整 ZIP：$fork_releases"
+    print -u2 -- '請勿使用上游 ppp753951555/poe2-mac-zh-hant 的正式版覆蓋本資料夾。'
+    print -u2 -- '若你了解風險且確定下載來源為本 fork，可設 POE2_ZH_UPDATE_ALLOW=1 後再執行。'
+    return 1
+  fi
+
+  # 阻擋預設／明顯指向上游的 URL，除非呼叫端明確覆寫為其他位址且允許。
+  if [[ "$update_url" == *'ppp753951555/poe2-mac-zh-hant'* ]]; then
+    print -u2 -- '拒絕從上游 Releases 更新：會蓋掉本 fork 的篩選器安全邏輯。'
+    print -u2 -- "請改用：$fork_releases"
+    return 1
+  fi
+
   local ps_out
-  # 指定 UTF-8，ps 才不會把路徑裡的中文字轉成跳脫字元而比對不到。
   ps_out=$(LC_ALL=en_US.UTF-8 /bin/ps -axo command= 2>/dev/null)
   if [[ "$ps_out" == *"$script_dir/apply.mjs"* ]]; then
     print -- '偵測到本資料夾的工具正在執行。請等它跑完（或關閉後）再執行更新工具。未做任何變更。'
@@ -76,153 +99,94 @@ main() {
   local extract_dir="$work_dir/extract"
   /bin/mkdir -p "$extract_dir" || { print -u2 -- '無法建立暫存目錄，未做任何變更。'; return 1; }
 
-  print -- '正在從 GitHub 下載最新版…'
+  print -- '正在從 GitHub 下載（已設 POE2_ZH_UPDATE_ALLOW=1）…'
+  print -- "URL: $update_url"
   local -a curl_opts
-  curl_opts=(--fail --location --proto '=https,file' --proto-redir '=https' --retry 2 --show-error --output "$zip_file" --dump-header "$work_dir/headers.txt" --write-out '%{url_effective}')
-  if [[ -t 2 ]]; then curl_opts+=(--progress-bar); else curl_opts+=(--silent); fi
-  local effective_url
-  effective_url=$(/usr/bin/curl "${curl_opts[@]}" "$update_url")
-  if (( $? != 0 )) || [[ ! -s "$zip_file" ]]; then
-    print -u2 -- '下載失敗，請檢查網路連線後再試一次。未做任何變更。'
+  curl_opts=(--fail --location --silent --show-error --proto '=https,file' --proto-redir '=https,file')
+  if ! /usr/bin/curl "${curl_opts[@]}" --output "$zip_file" -- "$update_url"; then
+    print -u2 -- '下載失敗。請檢查網路，或改至 Releases 頁手動下載。'
+    print -u2 -- "$fork_releases"
     return 1
   fi
 
-  # 顯示用版本：從 /releases/download/<tag>/ 解析；解析不到就顯示「最新版」。
-  # GitHub 會再轉址到 CDN，最終網址不含 tag，所以最終網址沒有時改看轉址過程的 Location 標頭。
-  local version='最新版' release_url=$effective_url header_line
-  if [[ "$release_url" != */releases/download/*/* && -f "$work_dir/headers.txt" ]]; then
-    while IFS= read -r header_line; do
-      header_line=${header_line%$'\r'}
-      if [[ "${header_line:l}" == location:* && "$header_line" == */releases/download/*/* ]]; then
-        release_url=${header_line#*: }
+  if ! /usr/bin/unzip -q -d "$extract_dir" -- "$zip_file"; then
+    bad_download '無法解壓 ZIP'
+    return 1
+  fi
+
+  # 找出內含 apply.mjs 的根目錄（允許多一層資料夾）。
+  local root=''
+  if [[ -f "$extract_dir/apply.mjs" ]]; then
+    root=$extract_dir
+  else
+    local d
+    for d in "$extract_dir"/*(N/); do
+      if [[ -f "$d/apply.mjs" ]]; then
+        root=$d
         break
       fi
-    done < "$work_dir/headers.txt"
+    done
   fi
-  if [[ "$release_url" == */releases/download/*/* ]]; then
-    local tag=${${release_url#*/releases/download/}%%/*}
-    [[ "$tag" =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' ]] && version=$tag
-  fi
+  [[ -n "$root" ]] || { bad_download 'ZIP 內找不到 apply.mjs'; return 1; }
 
-  /usr/bin/ditto -x -k "$zip_file" "$extract_dir" >/dev/null 2>&1 ||
-    { bad_download '無法解開 ZIP'; return 1; }
+  # 基本結構檢查
+  [[ -f "$root/runtime/node" || -f "$root/runtime/LICENSE" ]] || { bad_download '缺少 runtime'; return 1; }
+  [[ -f "$root/繁中遊玩.command" ]] || { bad_download '缺少 繁中遊玩.command'; return 1; }
 
-  # 驗證：恰好一個頂層資料夾
-  local -a top_entries
-  top_entries=( "$extract_dir"/*(ND) )
-  if (( ${#top_entries} != 1 )) || [[ ! -d "${top_entries[1]}" || -L "${top_entries[1]}" ]]; then
-    bad_download '頂層內容不是單一資料夾'; return 1
-  fi
-  local root=${top_entries[1]}
-
-  # 驗證：不含 symlink 或其他特殊檔案
-  local odd
-  odd=$(/usr/bin/find "$root" -not -type f -not -type d -print -quit 2>/dev/null)
-  if [[ -n "$odd" ]]; then
-    bad_download '內容含有符號連結或特殊檔案'; return 1
-  fi
-
-  # 驗證：必要檔案與執行權限
-  local rel
-  for rel in 繁中遊玩.command 還原並啟動.command apply.mjs runtime/node lib/ggpk-fileops; do
-    if [[ ! -f "$root/$rel" || -L "$root/$rel" ]]; then
-      bad_download "缺少 $rel"; return 1
-    fi
-  done
-  for rel in 繁中遊玩.command 還原並啟動.command runtime/node lib/ggpk-fileops; do
-    if [[ ! -x "$root/$rel" ]]; then
-      bad_download "$rel 沒有執行權限"; return 1
-    fi
-  done
-  if ! "$root/runtime/node" --check "$root/apply.mjs" >/dev/null 2>&1; then
-    bad_download '新版無法在本機執行'; return 1
-  fi
-
-  # 新版所有一般檔案的相對路徑；更新工具.command 放最後替換。
-  local -a all_files rels
-  local f
-  all_files=( "$root"/**/*(ND.) )
-  for f in "${all_files[@]}"; do
-    rel=${f#$root/}
-    [[ "$rel" == 更新工具.command ]] && continue
-    rels+=("$rel")
-  done
-  rels=( "${(@o)rels}" )
-  [[ -f "$root/更新工具.command" ]] && rels+=(更新工具.command)
-
-  # 預檢：目標必須是一般檔案（非資料夾、非 symlink），上層路徑必須是資料夾（非 symlink）。
-  local target dir_rel part walk
-  for rel in "${rels[@]}"; do
-    target="$script_dir/$rel"
-    if [[ -e "$target" || -L "$target" ]]; then
-      if [[ -L "$target" || ! -f "$target" ]]; then
-        print -u2 -- "預檢失敗：$rel 在本資料夾已存在，但不是一般檔案。為避免弄壞您的檔案，未做任何變更。"
-        return 1
-      fi
-    fi
-    dir_rel=${rel:h}
-    if [[ "$dir_rel" != . ]]; then
-      walk=$script_dir
-      for part in ${(s:/:)dir_rel}; do
-        walk="$walk/$part"
-        if [[ -e "$walk" || -L "$walk" ]]; then
-          if [[ -L "$walk" || ! -d "$walk" ]]; then
-            print -u2 -- "預檢失敗：${walk#$script_dir/} 已存在，但不是資料夾。為避免弄壞您的檔案，未做任何變更。"
-            return 1
-          fi
-        else
-          break
-        fi
-      done
-    fi
-  done
-
-  # 已是最新版？
-  local same=1 new_x old_x
-  for rel in "${rels[@]}"; do
-    target="$script_dir/$rel"
-    if [[ ! -f "$target" ]] || ! /usr/bin/cmp -s "$root/$rel" "$target"; then
-      same=0
-      break
-    fi
-    new_x=0; old_x=0
-    [[ -x "$root/$rel" ]] && new_x=1
-    [[ -x "$target" ]] && old_x=1
-    if [[ $new_x != $old_x ]]; then
-      same=0
-      break
-    fi
-  done
-  if (( same )); then
-    print -- "已是最新版（$version），未做任何變更。"
-    return 0
-  fi
-
-  # 逐檔替換：先複製到目標同資料夾的暫存檔，再 rename 蓋過目標。
-  print -- "正在更新到 $version…"
-  local staged dir
-  for rel in "${rels[@]}"; do
-    target="$script_dir/$rel"
-    dir=${target:h}
-    if ! /bin/mkdir -p "$dir"; then
-      print -u2 -- "更新失敗：無法建立資料夾 ${dir#$script_dir/}。請再執行一次更新工具，或重新下載完整 ZIP。"
+  # 若有 node，做語法檢查
+  if [[ -x "$root/runtime/node" && -f "$root/apply.mjs" ]]; then
+    if ! "$root/runtime/node" --check "$root/apply.mjs" >/dev/null 2>&1; then
+      bad_download 'apply.mjs 語法檢查失敗'
       return 1
     fi
-    staged=$(/usr/bin/mktemp "$dir/.poe2-new.XXXXXX") || {
+  fi
+
+  # 拒絕 symlink 進入覆蓋清單
+  local -a rels=()
+  local f rel
+  while IFS= read -r f; do
+    rel=${f#$root/}
+    [[ -z "$rel" || "$rel" == "$f" ]] && continue
+    if [[ -L "$f" ]]; then
+      bad_download "含有符號連結：$rel"
+      return 1
+    fi
+    [[ -f "$f" ]] || continue
+    [[ "$rel" == 更新工具.command ]] && continue
+    rels+=("$rel")
+  done < <(/usr/bin/find "$root" -type f -print)
+
+  [[ -f "$root/更新工具.command" ]] && rels+=(更新工具.command)
+
+  local dest tmp dir
+  for rel in "${rels[@]}"; do
+    dest="$script_dir/$rel"
+    dir=${dest:h}
+    /bin/mkdir -p -- "$dir" || {
+      print -u2 -- "更新失敗：無法建立資料夾 ${dir#$script_dir/}。請再執行一次更新工具，或重新下載完整 ZIP。"
+      return 1
+    }
+    tmp=$(/usr/bin/mktemp "$dir/.poe2-stage.XXXXXX") || {
       print -u2 -- "更新失敗：$rel（無法建立暫存檔）。請再執行一次更新工具，或重新下載完整 ZIP。"
       return 1
     }
-    staged_files+=("$staged")
-    if ! /bin/cp -p "$root/$rel" "$staged" || ! /bin/mv -f "$staged" "$target"; then
+    staged_files+=("$tmp")
+    /bin/cp -p -- "$root/$rel" "$tmp" || {
       print -u2 -- "更新失敗：$rel。請再執行一次更新工具，或重新下載完整 ZIP。"
       return 1
-    fi
-    staged_files=( "${(@)staged_files:#$staged}" )
+    }
+    /bin/mv -f -- "$tmp" "$dest" || {
+      print -u2 -- "更新失敗：$rel。請再執行一次更新工具，或重新下載完整 ZIP。"
+      return 1
+    }
+    staged_files=("${staged_files:#$tmp}")
   done
 
   clear_quarantine
-  print -- "已更新到 $version。之後照常雙擊「繁中遊玩.command」。"
+  print -- '更新完成。請關閉後重新開啟啟動器或 .command。'
+  print -- '提醒：本工具無 SHA-256／簽章驗證；請只從你信任的 fork Releases 下載。'
   return 0
 }
 
-{ main "$@"; exit $? }
+main "$@"
+exit $?

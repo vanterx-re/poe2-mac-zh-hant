@@ -1,40 +1,34 @@
-PoE 2 一鍵繁中
+PoE 2 一鍵繁中（篩選器安全版 1.0.5-english-slot-filter-safe）
 
-適用於 macOS 13.5 以上的 Apple Silicon（M 系列）Mac，並使用裝在預設位置的官方 Mac 獨立版。工具已內附 Node.js。
+預設模式：英文槽 UI 繁中 + 保留英文名表（baseitemtypes／itemclasses／mods／words）
+啟動語言：en-US（市集英文搜尋；NeverSink 英文篩選器）
 
-使用前請閱讀「免責聲明.md」及其中連結的 GGG 使用條款。
+【重要】請先關閉 Path of Exile 2 與官方啟動器。
 
-舊版升級請先還原
+若目前已是日文槽繁中（1.0.4-filter-safe-ja）或其他舊覆蓋：
+請先關閉遊戲／啟動器，雙擊「還原並啟動.command」，關閉啟動器後再雙擊「繁中遊玩.command」。
+（本版對不同 patchMode 也會自動還原再重套。）
 
-如果目前還在用舊版的日文覆蓋，請先用舊版工具還原，再升級。
+一般使用：
+1. 雙擊「繁中遊玩.command」→ 套用後以 en-US 啟動。
+2. 進遊戲後確認 NeverSink／FilterBlade 線上篩選器；必要時在選項重新整理。
+3. 預期：選單／任務／說明偏繁中；物品基底名偏英文；篩選器與市集英文名正常。
 
-1. 關閉遊戲和官方啟動器，雙擊舊版資料夾裡的「還原並啟動.command」，還原套用前的 Content.ggpk。
-2. 等官方啟動器檢查並完成遊戲更新。看到 Launch 後，直接關閉啟動器，不用進遊戲。
-3. 依目前版本更新工具。
-   - v1.0.2 玩家請雙擊「更新工具.command」。
-   - v1.0.1 或更早版本的玩家請從下方網址下載新版 ZIP 並完整解壓縮。
-     https://github.com/ppp753951555/poe2-mac-zh-hant/releases/latest
-   - 如果已經下載並解壓縮新版 ZIP，請直接到第 4 步。
-4. 雙擊新版資料夾裡的「繁中遊玩.command」，將繁中套用到英文語系並啟動遊戲。
+還原：
+雙擊「還原並啟動.command」。
 
-首次安裝
+檢查（不修改）：
+在工具資料夾終端機執行：
+  runtime/node apply.mjs --check --no-launch
+應看到四張名表「維持英文」，且檢核含 Divine Orb／Hellion's 等。
 
-1. 用官方啟動器完成遊戲更新，再關閉遊戲和啟動器。
-2. 解壓縮整個 ZIP，保留資料夾內的所有檔案和子資料夾。
-3. 雙擊「繁中遊玩.command」。若啟動器顯示 Launch，按下即可進入遊戲。
+進階改日文槽（市集可能日文）：
+  runtime/node apply.mjs --mode japanese-slot --play --no-launch
 
-自 v1.0.3 起，工具會把可配對的官方繁中資料表和詞綴說明套用到英文語系。圖片沿用舊版已配對的圖片組，且須有完整的英文配對。已實測用英文名稱「Goldrim Felt Cap」搜尋遊戲內市集，結果顯示繁中物品名稱與詞綴。
+請勿使用「更新工具.command」抓上游正式版覆蓋本機邏輯。
+本 fork 的「更新工具」預設已停用；請改從本倉庫 Releases 手動下載：
+  https://github.com/vanterx-re/poe2-mac-zh-hant/releases
+（進階：POE2_ZH_UPDATE_ALLOW=1 才啟用；會拒絕上游 URL。）
 
-還原與遊戲更新
-
-要切回套用前的語系或更新遊戲，請先關閉遊戲和官方啟動器，再雙擊「還原並啟動.command」。工具會還原套用前的 Content.ggpk 和語系，並開啟官方啟動器檢查更新。若要繼續用繁中，等更新完成後關閉啟動器，再雙擊「繁中遊玩.command」。
-
-第一次開啟：從瀏覽器下載的檔案，第一次雙擊會被 macOS 擋下。請到「系統設定 → 隱私權與安全性」按「強制打開」。只需要對第一個打開的檔案做一次：工具啟動時會解除同一包內附程式（另一個啟動檔、更新工具、runtime/node、lib/ggpk-fileops）的下載隔離標記，其餘不必再各自核准。
-
-之後要更新工具時，若已套用繁中，請先按上方步驟還原並關閉啟動器。雙擊「更新工具.command」即可從 GitHub Releases 下載最新版並就地更新，不必再強制打開。只有更新工具會連網，「繁中遊玩」與「還原並啟動」不連網。更新只會覆蓋工具自己的檔案，不會刪除資料夾內的其他檔案。
-
-連第一次都不必強制打開：在「終端機」貼上下面這行指令（會下載到「下載項目」並開啟資料夾）：
-
-cd ~/Downloads && curl -fLO https://github.com/ppp753951555/poe2-mac-zh-hant/releases/latest/download/PoE2-Mac-ZhHant.zip && unzip -oq PoE2-Mac-ZhHant.zip && open PoE2-一鍵繁中
-
-備份位於遊戲目錄 ~/Library/Application Support/Path of Exile 2/。工具只保留目前使用中的那一組備份。「繁中遊玩」確認這組備份完整後，會自動清除先前留下的舊備份。想另外留存的備份請先搬到別的資料夾。
+啟動器 App 為未公證／adhoc 簽章；第一次開啟請到「隱私權與安全性」強制打開。
+修改 Content.ggpk 有帳號／檔案風險，見 免責聲明.md 與 GGG 使用條款。

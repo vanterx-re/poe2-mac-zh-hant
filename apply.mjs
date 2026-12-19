@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 import { decompressUnsafe } from './lib/ooz-wasm/index.js';
 import { putTraditionalChineseInSegment } from './lib/csd.mjs';
 
-const englishLocale = 'en-US';
 const gameApp = 'Path of Exile 2.app';
 const defaultGameDirectory = join(homedir(), 'Library/Application Support/Path of Exile 2');
 const fileOperations = fileURLToPath(new URL('./lib/ggpk-fileops', import.meta.url));
@@ -22,15 +21,52 @@ const backupFile = /^Content\.ggpk\.before-zh-Hant-[A-Za-z0-9][A-Za-z0-9._]{0,63
 const localeCode = /^[a-z]{2}(?:-[a-z0-9]{2,8}){0,2}$/i;
 
 const traditionalFolder = '/traditional chinese/';
+const localeFolder = /(^|\/)(japanese|traditional chinese)(?=\/)/;
 const stableStringIds = new Set([
   'baseitemtypes', 'passiveskills', 'mods', 'itemclasses', 'clientstrings', 'clientstrings2',
   'activeskills', 'ascendancy', 'quest', 'questtrackergroup', 'mappins',
   'completionnotifications', 'worldareas', 'endgamemapobjectives',
 ].map(name => name + '.datcl64'));
+// NeverSink / FilterBlade English matchers: BaseType, Class, HasExplicitMod, unique Words.
+// Old 1.0.3-filter-safe omitted mods → HasExplicitMod broke; these four must stay English on en-US.
+const preserveEnglishForFilters = new Set([
+  'baseitemtypes.datcl64',
+  'itemclasses.datcl64',
+  'mods.datcl64',
+  'words.datcl64',
+]);
 const questRowKeys = new Map([
   ['queststates.datcl64', [[0, 20]]], // Quest reference and state order.
   ['endgamemaps.datcl64', [[0, 16]]], // Unique WorldAreas reference.
 ]);
+
+const patchModes = {
+  'english-slot-filter-safe': {
+    playLocale: 'en-US',
+    csdLocale: null, // overwrite default / English CSD segment
+    slot: 'english',
+    label: '英文槽（篩選器安全）',
+  },
+  'japanese-slot': {
+    playLocale: 'ja-JP',
+    csdLocale: 'Japanese',
+    slot: 'japanese',
+    label: '日文槽',
+  },
+};
+const defaultPatchMode = 'english-slot-filter-safe';
+let patchMode = defaultPatchMode;
+let playLocale = patchModes[patchMode].playLocale;
+let csdLocale = patchModes[patchMode].csdLocale;
+
+function configurePatchMode(name) {
+  if (!patchModes[name]) {
+    throw new Error(`未知模式 ${name}（可用：${Object.keys(patchModes).join(', ')}）`);
+  }
+  patchMode = name;
+  playLocale = patchModes[name].playLocale;
+  csdLocale = patchModes[name].csdLocale;
+}
 
 // All archive reads are synchronous. One handle is active at a time.
 let pack;
@@ -463,6 +499,11 @@ function verifyPayloadDigest(record) {
 }
 
 function localizedPaths(index) {
+  if (patchModes[patchMode].slot === 'japanese') return localizedPathsJapanese(index);
+  return localizedPathsEnglishFilterSafe(index);
+}
+
+function localizedPathsEnglishFilterSafe(index) {
   const available = new Set();
   const traditional = new Set();
   const descriptions = new Set();
@@ -480,6 +521,7 @@ function localizedPaths(index) {
     }
   }
   const pairs = [];
+  const filterPreserved = [];
   let unmatched = 0;
   for (const source of [...traditional].sort()) {
     const target = source.replace(traditionalFolder, '/');
@@ -498,12 +540,124 @@ function localizedPaths(index) {
       unmatched++;
       continue;
     }
+    // Leave English BaseType / Class / mods / Words untouched for loot filters + EN trade names.
+    if (isTable && preserveEnglishForFilters.has(basename(target))) {
+      filterPreserved.push(target);
+      continue;
+    }
     pairs.push({ target, source, isTable });
   }
   if (!pairs.some(pair => pair.isTable) || descriptions.size === 0) {
     throw new Error('找不到可配對的 Mac 英文與繁中資料表或共用說明檔');
   }
-  return { pairs, descriptions: [...descriptions].sort(), unmatched };
+  return { pairs, descriptions: [...descriptions].sort(), unmatched, filterPreserved };
+}
+
+function localizedPathsJapanese(index) {
+  const japanese = new Set();
+  const traditional = new Set();
+  const descriptions = new Set();
+  for (let cursor = 0; cursor < index.directories.length; cursor += 20) {
+    const start = index.directories.readUInt32LE(cursor + 8);
+    const size = index.directories.readUInt32LE(cursor + 12);
+    if (start + size > index.paths.length) throw new Error('Invalid GGPK path table range');
+    for (const name of parsePaths(index.paths.subarray(start, start + size))) {
+      const path = name.toLowerCase();
+      if (/^data\/statdescriptions\/.+\.csd$/.test(path)) descriptions.add(path);
+      const match = localeFolder.exec(path);
+      if (!match || !/\.(?:datcl64|dds|dds\.header)$/.test(path)) continue;
+      (match[2] === 'japanese' ? japanese : traditional).add(path);
+    }
+  }
+  const pairs = [];
+  let unmatched = 0;
+  for (const path of [...japanese].sort()) {
+    const source = path.replace(localeFolder, '$1traditional chinese');
+    const isTable = path.endsWith('.datcl64');
+    const previousImage = path.replace(/\.header$/, '');
+    const translatedImage = source.replace(/\.header$/, '');
+    const imageHasMatchingParts = japanese.has(previousImage) && traditional.has(translatedImage) &&
+      japanese.has(`${previousImage}.header`) === traditional.has(`${translatedImage}.header`);
+    if (!traditional.has(source) || (!isTable && !imageHasMatchingParts)) {
+      unmatched++;
+      continue;
+    }
+    pairs.push({ target: path, source, isTable });
+  }
+  if (!pairs.some(pair => pair.isTable) || descriptions.size === 0) {
+    throw new Error('找不到可配對的 Mac 日文與繁中資料表或共用說明檔');
+  }
+  // Japanese slot never touches English tables, so filter preservation is implicit.
+  return { pairs, descriptions: [...descriptions].sort(), unmatched, filterPreserved: [] };
+}
+
+function utf32leNeedle(text) {
+  const codes = [...text];
+  const needle = Buffer.allocUnsafe(codes.length * 4);
+  for (let i = 0; i < codes.length; i++) needle.writeUInt32LE(codes[i].codePointAt(0), i * 4);
+  return needle;
+}
+
+function assetHasText(asset, text) {
+  return asset.includes(utf32leNeedle(text));
+}
+
+function pointerSlice(index, offset) {
+  return index.files.subarray(offset + 8, offset + 20);
+}
+
+function verifyFilterSafety(index, filterPreserved) {
+  if (patchModes[patchMode].slot !== 'english') {
+    return { ok: true, notes: ['日文槽模式：英文名表完全未重導（篩選器／市集語系依 ja-JP）'] };
+  }
+  const notes = [];
+  const required = [...preserveEnglishForFilters].map(name => `data/balance/${name}`);
+  const uiSamples = ['data/balance/clientstrings.datcl64', 'data/balance/traditional chinese/clientstrings.datcl64'];
+  const probe = [
+    ...required,
+    ...required.map(path => path.replace('data/balance/', 'data/balance/traditional chinese/')),
+    ...uiSamples,
+  ];
+  const locations = locateAssets(index, probe, false);
+  for (const englishPath of required) {
+    const en = locations.get(englishPath);
+    const tc = locations.get(englishPath.replace('data/balance/', 'data/balance/traditional chinese/'));
+    if (en === undefined || tc === undefined) {
+      throw new Error(`篩選器安全檢查找不到 ${englishPath}`);
+    }
+    if (pointerSlice(index, en).equals(pointerSlice(index, tc))) {
+      throw new Error(`篩選器關鍵表已被重導成繁中：${englishPath}`);
+    }
+    if (!filterPreserved.includes(englishPath)) {
+      throw new Error(`篩選器關鍵表未列入保留清單：${englishPath}`);
+    }
+  }
+  const payloads = new Map();
+  const baseEn = readIndexedAsset(index, locations.get('data/balance/baseitemtypes.datcl64'), payloads);
+  const modsEn = readIndexedAsset(index, locations.get('data/balance/mods.datcl64'), payloads);
+  if (!assetHasText(baseEn, 'Divine Orb')) {
+    throw new Error('英文 baseitemtypes 缺少 Divine Orb（名表可能已非英文）');
+  }
+  notes.push('英文 baseitemtypes 仍含 Divine Orb');
+  for (const sample of ["Hellion's", 'Merciless', 'Divine']) {
+    if (assetHasText(modsEn, sample)) {
+      notes.push(`英文 mods 仍含 ${sample}`);
+      break;
+    }
+  }
+  if (!notes.some(n => n.includes('mods'))) {
+    // Soft note: mod name pool varies by patch; pointer inequality already proved EN≠TC.
+    notes.push('英文 mods 指標 ≠ 繁中（抽樣字串未命中 Hellion\'s／Merciless／Divine）');
+  }
+  const csEn = locations.get('data/balance/clientstrings.datcl64');
+  const csTc = locations.get('data/balance/traditional chinese/clientstrings.datcl64');
+  if (csEn !== undefined && csTc !== undefined) {
+    const redirected = pointerSlice(index, csEn).equals(pointerSlice(index, csTc));
+    notes.push(redirected
+      ? 'clientstrings 英文槽已指向繁中（UI 可繁中）'
+      : 'clientstrings 尚未重導（套用後應指向繁中）');
+  }
+  return { ok: true, notes };
 }
 
 function locateAssets(index, paths, required = true) {
@@ -547,7 +701,8 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
     if (rejectLegacyPatch && hasLegacyJapaneseRedirect(index)) {
       throw new Error('偵測到舊版日文覆蓋，但缺少可驗證的還原紀錄。請用官方啟動器修復原始 GGPK 後再套用。');
     }
-    const { pairs, descriptions, unmatched } = localizedPaths(index);
+    const { pairs, descriptions, unmatched, filterPreserved } = localizedPaths(index);
+    const filterSafety = verifyFilterSafety(index, filterPreserved);
     const locations = locateAssets(index, [...pairs.flatMap(({ source, target }) => [source, target]), ...descriptions]);
     const chunkSize = readPack(60, index.indexRecord.dataOffset).readUInt32LE(40);
     const changedChunks = new Set();
@@ -621,7 +776,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
         const start = index.files.readUInt32LE(cursor + 12);
         const end = start + index.files.readUInt32LE(cursor + 16);
         const asset = payload.subarray(start, end);
-        const { data, statistics } = putTraditionalChineseInSegment(asset, description);
+        const { data, statistics } = putTraditionalChineseInSegment(asset, description, csdLocale);
         localized += statistics.withTraditional;
         fallback += statistics.fallback;
         if (statistics.changed === 0) {
@@ -651,7 +806,8 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
     }
     return {
       revision, digest, rootDigest, changes, redirects, descriptionChanges, localized, fallback, unmatched,
-      tables, imageResources, descriptions: descriptions.length, skipped,
+      tables, imageResources, descriptions: descriptions.length, skipped, filterPreserved,
+      filterSafety, patchMode,
     };
   });
 }
@@ -766,14 +922,20 @@ function readOriginalLanguage(directory) {
 }
 
 function assertGameClosed(directory) {
+  // Only block the real game / PackCheck under Path of Exile 2.app.
+  // Do NOT match this tool's native UI binary (…/PoE2一鍵繁中啟動器.app/…/PoE2Launcher):
+  // that false positive made「繁中啟動／還原啟動」always exit 1 while the app was open.
   const executables = join(directory, gameApp, 'Contents/MacOS') + '/';
+  const bareGame = /^(?:.*\/Contents\/MacOS\/)?(?:Path of Exile 2|PackCheck)$/;
   const output = execFileSync('/bin/ps', ['-axo', 'pid=,comm='], { encoding: 'utf8' });
   for (const line of output.split('\n')) {
     const match = line.match(/^\s*(\d+)\s+(.+)$/);
     if (!match) continue;
     const [, pid, command] = match;
-    if (command.startsWith(executables) || /^(?:.*\/Contents\/MacOS\/)?(?:Path of Exile 2|PoE2Launcher)$/.test(command)) {
-      throw new Error(`PoE 2 或啟動器仍在執行（PID ${pid}）。請關閉後再執行。`);
+    if (command.startsWith(executables) || bareGame.test(command)) {
+      throw new Error(
+        `偵測到 Path of Exile 2 仍在執行：PID ${pid}（${command}）。` +
+        `請關閉遊戲與官方啟動器後再執行（本工具的「PoE2一鍵繁中啟動器」可保持開啟）。`);
     }
   }
 }
@@ -823,7 +985,8 @@ function matchesSnapshot(entry, snapshot) {
 
 function storeReceipt(backup, build, locale, original, localizedPath, localized) {
   const receipt = {
-    format: 2, build, locale, created: Date.now(),
+    format: 2, build, locale, patchMode, created: Date.now(),
+    preservedFilterTables: [...preserveEnglishForFilters],
     original: describeSnapshot(backup, original),
     localized: describeSnapshot(localizedPath, localized),
   };
@@ -951,7 +1114,8 @@ function applyChanges(directory, active, build, plan, originalLocale) {
     if (verified.redirects > 0 || verified.descriptionChanges > 0 || verified.digest === plan.digest ||
         verified.tables !== plan.tables || verified.imageResources !== plan.imageResources ||
         verified.descriptions !== plan.descriptions || verified.localized !== plan.localized ||
-        verified.skipped.join('\n') !== plan.skipped.join('\n')) {
+        verified.skipped.join('\n') !== plan.skipped.join('\n') ||
+        verified.filterPreserved.join('\n') !== plan.filterPreserved.join('\n')) {
       throw new Error('工作副本的讀回驗證失敗');
     }
     if (readBuild(directory) !== build) throw new Error('處理期間 PoE 2 的版本有變動，請更新完再執行');
@@ -1011,12 +1175,14 @@ function main(args) {
   let folder = defaultGameDirectory;
   let mode = 'apply';
   let launch = true;
+  configurePatchMode(defaultPatchMode);
   for (let position = 0; position < args.length; position++) {
     const argument = args[position];
     if (argument === '--help' || argument === '-h') {
-      console.log('PoE 2 一鍵繁中\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
+      console.log('PoE 2 一鍵繁中（篩選器安全）\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
         '要換回套用前的版本，執行「還原並啟動.command」。\n' +
         '--check  只檢查 GGPK 語系套用狀態\n--no-launch  切換後停在終端機\n' +
+        '--mode english-slot-filter-safe|japanese-slot  補丁模式（預設 english-slot-filter-safe）\n' +
         '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄');
       return;
     }
@@ -1024,6 +1190,8 @@ function main(args) {
       mode = argument.slice(2);
     } else if (argument === '--no-launch') {
       launch = false;
+    } else if (argument === '--mode' && args[position + 1] && !args[position + 1].startsWith('--')) {
+      configurePatchMode(args[++position]);
     } else if (argument === '--game-dir' && args[position + 1] && !args[position + 1].startsWith('--')) {
       folder = resolve(args[++position]);
     } else {
@@ -1051,18 +1219,24 @@ function main(args) {
       return;
     }
     previousReceipt = found?.receipt;
-    if (found?.receipt.format === 2) {
+    const receiptMode = found?.receipt?.patchMode;
+    // Treat missing patchMode as legacy full/narrow english-slot overlays.
+    const compatiblePatch = receiptMode === patchMode ||
+      (patchMode === 'english-slot-filter-safe' && receiptMode === undefined && found?.receipt?.format === 2 &&
+        Array.isArray(found.receipt.preservedFilterTables) &&
+        [...preserveEnglishForFilters].every(name => found.receipt.preservedFilterTables.includes(name)));
+    if (found?.receipt.format === 2 && compatiblePatch) {
       if (found.original && revisionAt(join(directory, found.receipt.localized.name))) {
         switchSnapshot(directory, active, build, current, found.receipt.original, found.receipt.localized);
         removeSupersededBackups(directory, found.receipt.original.name);
-        console.log('已換上這個版本先前驗證的繁中 GGPK。');
-        if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
+        console.log(`已換上這個版本先前驗證的繁中 GGPK（${patchModes[patchMode].label}）。`);
+        if (mode === 'play' && launch) launchGame(directory, playLocale, true);
         return;
       }
       if (found.localized) {
         removeSupersededBackups(directory, found.receipt.original.name);
-        console.log('目前的 GGPK 已是這個版本的繁中版。');
-        if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
+        console.log(`目前的 GGPK 已是這個版本的繁中版（${patchModes[patchMode].label}）。`);
+        if (mode === 'play' && launch) launchGame(directory, playLocale, true);
         return;
       }
     }
@@ -1072,33 +1246,43 @@ function main(args) {
         throw new Error('找不到原始 GGPK 備份。請先執行「還原並啟動.command」，或使用官方啟動器修復遊戲檔。');
       }
       switchSnapshot(directory, active, build, current, receipt.localized, receipt.original);
+      if (!compatiblePatch) {
+        const from = receiptMode ?? 'legacy-english-slot';
+        console.log(`偵測到不同補丁模式（${from} → ${patchMode}），已先還原；將重新套用 ${patchModes[patchMode].label}。`);
+        previousReceipt = receipt;
+      }
     }
   }
 
-  console.log(`正在檢查 PoE 2 ${build} 的 GGPK 和語系表。`);
+  console.log(`正在檢查 PoE 2 ${build} 的 GGPK（模式 ${patchMode}）。`);
   const plan = planArchive(active, mode !== 'check', mode !== 'check' && !previousReceipt);
   if (previousReceipt && !matchesSnapshot(plan, previousReceipt.original)) {
     throw new Error('準備套用時 GGPK 已變動。請確認遊戲與工具皆已關閉，再重新執行。');
   }
   unchanged(active, plan.revision);
   const coverage = `${plan.tables} 張文字表、${plan.imageResources} 個圖片資源、${plan.descriptions} 個說明檔，含 ${plan.localized} 段官方繁中說明。`;
+  if (plan.filterPreserved.length > 0) {
+    console.log(`為保留英文篩選器／市集英文名，以下名表維持英文、未改指向繁中\n${plan.filterPreserved.join('\n')}`);
+  }
+  for (const note of plan.filterSafety?.notes ?? []) console.log(`檢核：${note}`);
   if (plan.skipped.length > 0) console.warn(`以下資料表的語系版本結構不同，已跳過\n${plan.skipped.join('\n')}`);
-  if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的英文配對。`);
+  const pairLabel = patchModes[patchMode].slot === 'japanese' ? '日文' : '英文';
+  if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的${pairLabel}配對。`);
   if (plan.redirects === 0 && plan.descriptionChanges === 0) {
-    console.log(`英文語系已套用繁中。已驗證 ${coverage}`);
-    if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
+    console.log(`${pairLabel}語系已套用繁中（${patchModes[patchMode].label}）。已驗證 ${coverage}`);
+    if (mode === 'play' && launch) launchGame(directory, playLocale, true);
     return;
   }
   if (mode === 'check') {
     console.log(`已驗證 ${coverage}`);
-    console.log(`待重導 ${plan.redirects} 個英文資源，並更新 ${plan.descriptionChanges} 個共用說明檔。`);
+    console.log(`待重導 ${plan.redirects} 個${pairLabel}資源，並更新 ${plan.descriptionChanges} 個共用說明檔。`);
     return;
   }
   const digest = applyChanges(directory, active, build, plan, previousReceipt?.locale ?? readOriginalLanguage(directory));
-  console.log(`繁中已套用到英文語系。已驗證 ${coverage}`);
+  console.log(`繁中已套用到${pairLabel}語系（${patchModes[patchMode].label}）。已驗證 ${coverage}`);
   if (plan.fallback > 0) console.log(`官方包內有 ${plan.fallback} 段共用說明缺少繁中譯文。`);
   console.log(`新版索引 SHA-256 ${digest}`);
-  if (mode === 'play' && launch) launchGame(directory, englishLocale, true);
+  if (mode === 'play' && launch) launchGame(directory, playLocale, true);
 }
 
 try {
