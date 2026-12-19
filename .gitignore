@@ -5,3 +5,4 @@
 poe2_production_Config.ini
 runtime/node
 lib/ggpk-fileops
+dist/

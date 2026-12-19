@@ -26,9 +26,3 @@ PoE 2 一鍵繁中（篩選器安全版 1.0.5-english-slot-filter-safe）
   runtime/node apply.mjs --mode japanese-slot --play --no-launch
 
 請勿使用「更新工具.command」抓上游正式版覆蓋本機邏輯。
-本 fork 的「更新工具」預設已停用；請改從本倉庫 Releases 手動下載：
-  https://github.com/vanterx-re/poe2-mac-zh-hant/releases
-（進階：POE2_ZH_UPDATE_ALLOW=1 才啟用；會拒絕上游 URL。）
-
-啟動器 App 為未公證／adhoc 簽章；第一次開啟請到「隱私權與安全性」強制打開。
-修改 Content.ggpk 有帳號／檔案風險，見 免責聲明.md 與 GGG 使用條款。

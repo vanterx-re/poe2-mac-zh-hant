@@ -75,25 +75,69 @@ final class LauncherModel: ObservableObject {
   private var process: Process?
   private let maxLines = 400
 
+  private var isTranslocated: Bool {
+    Bundle.main.bundlePath.contains("/AppTranslocation/")
+  }
+
+  private func isToolRoot(_ dir: URL) -> Bool {
+    let apply = dir.appendingPathComponent("apply.mjs")
+    let node = dir.appendingPathComponent("runtime/node")
+    return FileManager.default.fileExists(atPath: apply.path)
+      && FileManager.default.fileExists(atPath: node.path)
+  }
+
+  private var rememberedToolRoot: URL? {
+    let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+      .appendingPathComponent("PoE2ZhHantLauncher", isDirectory: true)
+      .appendingPathComponent("tool-root.txt")
+    guard let support,
+          let text = try? String(contentsOf: support, encoding: .utf8) else { return nil }
+    let path = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !path.isEmpty else { return nil }
+    let url = URL(fileURLWithPath: path, isDirectory: true)
+    return isToolRoot(url) ? url : nil
+  }
+
+  private func rememberToolRoot(_ root: URL) {
+    guard let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+      return
+    }
+    let dir = base.appendingPathComponent("PoE2ZhHantLauncher", isDirectory: true)
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let file = dir.appendingPathComponent("tool-root.txt")
+    try? root.path.write(to: file, atomically: true, encoding: .utf8)
+  }
+
+  private func promptForToolRoot() -> URL? {
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.message = "請選擇含 apply.mjs 與 runtime/node 的工具資料夾（解壓後的完整資料夾）"
+    panel.prompt = "選擇"
+    guard panel.runModal() == .OK, let url = panel.url, isToolRoot(url) else { return nil }
+    rememberToolRoot(url)
+    return url
+  }
+
   private var toolRoot: URL? {
-    // Prefer: folder containing PoE2一鍵繁中啟動器.app
+    if let env = ProcessInfo.processInfo.environment["POE2_ZH_TOOL_ROOT"], !env.isEmpty {
+      let candidate = URL(fileURLWithPath: env, isDirectory: true)
+      if isToolRoot(candidate) { return candidate }
+    }
+    if let remembered = rememberedToolRoot { return remembered }
+
+    // Prefer: folder containing PoE2一鍵繁中啟動器.app (fails under App Translocation)
     let bundleURL = Bundle.main.bundleURL
     if bundleURL.pathExtension == "app" {
       let candidate = bundleURL.deletingLastPathComponent()
-      if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("apply.mjs").path) {
-        return candidate
-      }
+      if isToolRoot(candidate) { return candidate }
     }
     // Dev / swiftc without bundle: walk up from executable
     let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
     var dir = exe.deletingLastPathComponent()
-    for _ in 0..<6 {
-      let apply = dir.appendingPathComponent("apply.mjs")
-      let node = dir.appendingPathComponent("runtime/node")
-      if FileManager.default.fileExists(atPath: apply.path),
-         FileManager.default.fileExists(atPath: node.path) {
-        return dir
-      }
+    for _ in 0..<8 {
+      if isToolRoot(dir) { return dir }
       dir = dir.deletingLastPathComponent()
     }
     return nil
@@ -121,21 +165,62 @@ final class LauncherModel: ObservableObject {
     }
   }
 
+  func ensureExecutable(_ url: URL) {
+    let task = Process()
+    task.executableURL = URL(fileURLWithPath: "/bin/chmod")
+    task.arguments = ["u+x", url.path]
+    task.standardOutput = FileHandle.nullDevice
+    task.standardError = FileHandle.nullDevice
+    try? task.run()
+    task.waitUntilExit()
+  }
+
   func run(_ action: LauncherAction) {
     guard !isRunning else { return }
 
-    guard let root = toolRoot else {
-      lines = [LogLine(text: "找不到工具資料夾（apply.mjs / runtime/node）。請把本 App 放在工具資料夾內再開啟。", isError: true)]
+    var root = toolRoot
+    if root == nil {
+      if isTranslocated {
+        lines = [
+          LogLine(
+            text: "偵測到 macOS App Translocation（從「下載項目」直接開 .app 時常見）。請改雙擊「啟動器.command」，或手動選擇工具資料夾。",
+            isError: true
+          ),
+        ]
+      } else {
+        lines = [LogLine(text: "找不到工具資料夾（apply.mjs / runtime/node）。", isError: true)]
+      }
+      root = promptForToolRoot()
+    }
+
+    guard let root else {
+      lines.append(LogLine(text: "未選擇有效工具資料夾。請使用完整 Release ZIP 解壓後的資料夾（需含 runtime/node）。", isError: true))
       status = .err("缺少工具檔案")
       return
     }
+    rememberToolRoot(root)
 
     let nodeURL = root.appendingPathComponent("runtime/node")
     let applyURL = root.appendingPathComponent("apply.mjs")
-    guard FileManager.default.isExecutableFile(atPath: nodeURL.path),
+    let helperURL = root.appendingPathComponent("lib/ggpk-fileops")
+    ensureExecutable(nodeURL)
+    ensureExecutable(helperURL)
+    ensureExecutable(Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/PoE2Launcher"))
+
+    guard FileManager.default.fileExists(atPath: nodeURL.path),
           FileManager.default.fileExists(atPath: applyURL.path) else {
-      lines = [LogLine(text: "缺少 runtime/node 或 apply.mjs，請重新解壓縮整個資料夾。", isError: true)]
+      lines = [
+        LogLine(
+          text: "缺少 runtime/node 或 apply.mjs。GitHub「Source code」ZIP 不含執行檔；請改下載 Releases 的完整 PoE2-Mac-ZhHant.zip。",
+          isError: true
+        ),
+      ]
       status = .err("缺少程式檔案")
+      return
+    }
+    guard FileManager.default.isExecutableFile(atPath: nodeURL.path) else {
+      lines = [LogLine(text: "runtime/node 沒有執行權限。請雙擊「啟動器.command」或在終端機對該檔執行 chmod u+x。", isError: true)]
+      status = .err("沒有執行權限")
       return
     }
 
