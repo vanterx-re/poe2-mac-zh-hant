@@ -1001,10 +1001,15 @@ function storeReceipt(backup, build, locale, original, localizedPath, localized)
   }
 }
 
-function findReceipt(directory, build, entry) {
-  const found = [];
+function backupBuildName(name) {
+  const match = name.match(/^Content\.ggpk\.before-zh-Hant-([A-Za-z0-9][A-Za-z0-9._]{0,63})-[A-Za-z0-9]{6}(?:\.zh-Hant|\.json)?$/);
+  return match?.[1];
+}
+
+function loadReceipts(directory) {
+  const receipts = [];
   for (const file of readdirSync(directory, { withFileTypes: true })) {
-    if (!file.isFile() || !file.name.startsWith(`${backupPrefix}${build}-`) || !file.name.endsWith('.json')) continue;
+    if (!file.isFile() || !backupFile.test(file.name) || !file.name.endsWith('.json')) continue;
     const path = join(directory, file.name);
     const metadata = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
@@ -1016,18 +1021,74 @@ function findReceipt(directory, build, entry) {
         return snapshot?.name === expectedName && /^[a-f0-9]{64}$/.test(snapshot.digest) &&
           /^[a-f0-9]{64}$/.test(snapshot.rootDigest) && /^[0-9]+$/.test(snapshot.size);
       }
-      if (![1, 2].includes(receipt?.format) || receipt.build !== build || !localeCode.test(receipt.locale) ||
+      if (![1, 2].includes(receipt?.format) || typeof receipt.build !== 'string' || !localeCode.test(receipt.locale) ||
+          backupBuildName(backupName) !== receipt.build ||
           !validSnapshot(receipt.original, backupName) || !validSnapshot(receipt.localized, `${backupName}.zh-Hant`)) continue;
-      const original = matchesSnapshot(entry, receipt.original);
-      const localized = matchesSnapshot(entry, receipt.localized);
-      if (original || localized) found.push({ receipt, original, localized });
+      receipts.push(receipt);
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
     } finally {
       closeSync(metadata);
     }
   }
-  return found.sort((a, b) => b.receipt.created - a.receipt.created)[0];
+  return receipts.sort((a, b) => b.created - a.created);
+}
+
+function classifyReceipt(receipt, entry) {
+  const original = matchesSnapshot(entry, receipt.original);
+  const localized = matchesSnapshot(entry, receipt.localized);
+  return { receipt, original, localized };
+}
+
+function findReceipt(directory, build, entry) {
+  const found = [];
+  for (const receipt of loadReceipts(directory)) {
+    if (receipt.build !== build) continue;
+    const classified = classifyReceipt(receipt, entry);
+    if (classified.original || classified.localized) found.push(classified);
+  }
+  return found[0];
+}
+
+function findReceiptMatchingArchive(directory, entry) {
+  for (const receipt of loadReceipts(directory)) {
+    const classified = classifyReceipt(receipt, entry);
+    if (classified.original || classified.localized) return classified;
+  }
+  return undefined;
+}
+
+// Live GGPK still belongs to an older client backup, even if the receipt JSON is gone.
+function foreignBackupMatch(directory, build, entry) {
+  const size = entry.revision.size.toString();
+  for (const file of readdirSync(directory, { withFileTypes: true })) {
+    if (!file.isFile() || !backupFile.test(file.name) || file.name.endsWith('.json')) continue;
+    const fileBuild = backupBuildName(file.name);
+    if (!fileBuild || fileBuild === build) continue;
+    const path = join(directory, file.name);
+    const revision = revisionAt(path);
+    if (!revision?.isFile() || revision.size.toString() !== size) continue;
+    const backup = fingerprint(path);
+    if (backup.digest === entry.digest && backup.rootDigest === entry.rootDigest) {
+      return { name: file.name, build: fileBuild };
+    }
+  }
+  return undefined;
+}
+
+function staleArchiveBuild(directory, build, entry) {
+  const matching = findReceiptMatchingArchive(directory, entry);
+  if (matching && matching.receipt.build !== build) return matching.receipt.build;
+  return foreignBackupMatch(directory, build, entry)?.build;
+}
+
+function archiveLooksLocalized(path) {
+  const plan = planArchive(path, false, false);
+  return plan.redirects === 0 && plan.descriptionChanges === 0;
+}
+
+function restoreLaunchLocale() {
+  return patchModes[patchMode].slot === 'english' ? 'en-US' : playLocale;
 }
 
 // Every apply leaves a full-size backup set. Only the set matching the active archive can still be
@@ -1141,6 +1202,9 @@ function applyChanges(directory, active, build, plan, originalLocale) {
 function switchSnapshot(directory, active, build, entry, current, target) {
   const currentPath = join(directory, current.name);
   const targetPath = join(directory, target.name);
+  if (backupBuildName(current.name) !== build || backupBuildName(target.name) !== build) {
+    throw new Error(`不能把舊版 GGPK 備份換回目前的 PoE 2 ${build}`);
+  }
   const desired = fingerprint(targetPath);
   if (!matchesSnapshot(desired, target)) throw new Error(`GGPK 備份與版本紀錄不符 ${targetPath}`);
 
@@ -1207,15 +1271,41 @@ function main(args) {
   let previousReceipt;
   if (mode !== 'check') {
     const current = fingerprint(active);
+    const staleBuild = staleArchiveBuild(directory, build, current);
+    if (mode === 'play' && staleBuild) {
+      throw new Error(
+        `遊戲已更新到 PoE 2 ${build}，但目前 GGPK 仍是舊版 ${staleBuild}。` +
+        '請先按「還原」並讓官方啟動器完成更新，再按繁中。');
+    }
     const found = findReceipt(directory, build, current);
-    if (mode === 'restore' && !found) {
-      throw new Error('找不到符合目前版本與 GGPK 的套用紀錄。要更新遊戲，請直接開啟官方 App。');
+    if (mode === 'play' && !found && loadReceipts(directory).some(receipt => receipt.build !== build) &&
+        archiveLooksLocalized(active)) {
+      throw new Error(
+        `目前 GGPK 仍像舊版繁中，尚未換成 PoE 2 ${build} 的官方檔。` +
+        '請先按「還原」並讓官方啟動器完成更新，再按繁中。');
     }
     if (mode === 'restore') {
-      const { receipt, localized } = found;
-      if (localized) switchSnapshot(directory, active, build, current, receipt.localized, receipt.original);
-      console.log(`已確認套用前的 GGPK（PoE 2 ${build}）。`);
-      if (launch) launchGame(directory, receipt.locale, false);
+      const locale = restoreLaunchLocale();
+      if (found?.localized) {
+        const originalPath = join(directory, found.receipt.original.name);
+        if (!revisionAt(originalPath)) {
+          throw new Error('找不到這個版本的原始 GGPK 備份。請使用官方啟動器修復遊戲檔。');
+        }
+        switchSnapshot(directory, active, build, current, found.receipt.localized, found.receipt.original);
+        console.log(`已還原套用前的英文 GGPK（PoE 2 ${build}）。`);
+      } else if (found?.original) {
+        console.log(`目前已是套用前的英文 GGPK（PoE 2 ${build}）。`);
+      } else if (staleBuild) {
+        console.log(
+          `目前 GGPK 仍是舊版（PoE 2 ${staleBuild}）。不會還原舊備份，以免擋住官方更新。` +
+          '請讓官方客戶端完成更新後再按繁中。');
+      } else {
+        if (archiveLooksLocalized(active)) {
+          throw new Error('目前 GGPK 像是繁中套用狀態，但缺少可驗證的還原紀錄。請使用官方啟動器修復遊戲檔。');
+        }
+        console.log(`目前安裝已是英文（PoE 2 ${build}）。不會還原舊版備份。`);
+      }
+      if (launch) launchGame(directory, locale, false);
       return;
     }
     previousReceipt = found?.receipt;
