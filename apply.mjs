@@ -35,6 +35,9 @@ const preserveEnglishForFilters = new Set([
   'mods.datcl64',
   'words.datcl64',
 ]);
+// PlayerClass in monster definitions looks up the English Name field of Characters.
+// The Traditional Chinese table translates that field (for example, Sorceress -> 女術者).
+const charactersTable = 'data/balance/characters.datcl64';
 const questRowKeys = new Map([
   ['queststates.datcl64', [[0, 20]]], // Quest reference and state order.
   ['endgamemaps.datcl64', [[0, 16]]], // Unique WorldAreas reference.
@@ -540,6 +543,7 @@ function localizedPathsEnglishFilterSafe(index) {
       unmatched++;
       continue;
     }
+    if (isTable && target === charactersTable) continue;
     // Leave English BaseType / Class / mods / Words untouched for loot filters + EN trade names.
     if (isTable && preserveEnglishForFilters.has(basename(target))) {
       filterPreserved.push(target);
@@ -658,6 +662,16 @@ function verifyFilterSafety(index, filterPreserved) {
       : 'clientstrings 尚未重導（套用後應指向繁中）');
   }
   return { ok: true, notes };
+}
+
+function charactersRedirected(index) {
+  if (patchModes[patchMode].slot !== 'english') return false;
+  const translated = charactersTable.replace('data/balance/', 'data/balance/traditional chinese/');
+  const locations = locateAssets(index, [charactersTable, translated], false);
+  const english = locations.get(charactersTable);
+  const chinese = locations.get(translated);
+  return english !== undefined && chinese !== undefined &&
+    pointerSlice(index, english).equals(pointerSlice(index, chinese));
 }
 
 function locateAssets(index, paths, required = true) {
@@ -805,6 +819,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
       changes.push({ record: index.indexRecord, parents: [index.root, index.bundleFolder], segments });
     }
     return {
+      charactersRedirected: charactersRedirected(index),
       revision, digest, rootDigest, changes, redirects, descriptionChanges, localized, fallback, unmatched,
       tables, imageResources, descriptions: descriptions.length, skipped, filterPreserved,
       filterSafety, patchMode,
@@ -987,6 +1002,7 @@ function storeReceipt(backup, build, locale, original, localizedPath, localized)
   const receipt = {
     format: 2, build, locale, patchMode, created: Date.now(),
     preservedFilterTables: [...preserveEnglishForFilters],
+    ...(patchMode === 'english-slot-filter-safe' ? { preservedCharacterTable: true } : {}),
     original: describeSnapshot(backup, original),
     localized: describeSnapshot(localizedPath, localized),
   };
@@ -1176,7 +1192,7 @@ function applyChanges(directory, active, build, plan, originalLocale) {
         verified.tables !== plan.tables || verified.imageResources !== plan.imageResources ||
         verified.descriptions !== plan.descriptions || verified.localized !== plan.localized ||
         verified.skipped.join('\n') !== plan.skipped.join('\n') ||
-        verified.filterPreserved.join('\n') !== plan.filterPreserved.join('\n')) {
+        verified.filterPreserved.join('\n') !== plan.filterPreserved.join('\n') || verified.charactersRedirected) {
       throw new Error('工作副本的讀回驗證失敗');
     }
     if (readBuild(directory) !== build) throw new Error('處理期間 PoE 2 的版本有變動，請更新完再執行');
@@ -1311,10 +1327,12 @@ function main(args) {
     previousReceipt = found?.receipt;
     const receiptMode = found?.receipt?.patchMode;
     // Treat missing patchMode as legacy full/narrow english-slot overlays.
-    const compatiblePatch = receiptMode === patchMode ||
+    const outdatedCharacterPatch = patchMode === 'english-slot-filter-safe' && found !== undefined &&
+      found.receipt.preservedCharacterTable !== true;
+    const compatiblePatch = !outdatedCharacterPatch && (receiptMode === patchMode ||
       (patchMode === 'english-slot-filter-safe' && receiptMode === undefined && found?.receipt?.format === 2 &&
         Array.isArray(found.receipt.preservedFilterTables) &&
-        [...preserveEnglishForFilters].every(name => found.receipt.preservedFilterTables.includes(name)));
+        [...preserveEnglishForFilters].every(name => found.receipt.preservedFilterTables.includes(name))));
     if (found?.receipt.format === 2 && compatiblePatch) {
       if (found.original && revisionAt(join(directory, found.receipt.localized.name))) {
         switchSnapshot(directory, active, build, current, found.receipt.original, found.receipt.localized);
@@ -1336,7 +1354,10 @@ function main(args) {
         throw new Error('找不到原始 GGPK 備份。請先執行「還原並啟動.command」，或使用官方啟動器修復遊戲檔。');
       }
       switchSnapshot(directory, active, build, current, receipt.localized, receipt.original);
-      if (!compatiblePatch) {
+      if (outdatedCharacterPatch && receiptMode === patchMode) {
+        console.log('偵測到舊版繁中補丁，已先還原；將重新套用並保留英文職業資料，以避免怪物職業錯誤。');
+        previousReceipt = receipt;
+      } else if (!compatiblePatch) {
         const from = receiptMode ?? 'legacy-english-slot';
         console.log(`偵測到不同補丁模式（${from} → ${patchMode}），已先還原；將重新套用 ${patchModes[patchMode].label}。`);
         previousReceipt = receipt;
@@ -1350,6 +1371,11 @@ function main(args) {
     throw new Error('準備套用時 GGPK 已變動。請確認遊戲與工具皆已關閉，再重新執行。');
   }
   unchanged(active, plan.revision);
+  if (plan.charactersRedirected) {
+    throw new Error(`${charactersTable} 仍指向繁中，會造成怪物 Invalid class 錯誤。請先還原，再重新套用繁中。`);
+  } else if (patchModes[patchMode].slot === 'english') {
+    console.log(`為避免怪物職業錯誤，${charactersTable} 維持英文、未改指向繁中`);
+  }
   const coverage = `${plan.tables} 張文字表、${plan.imageResources} 個圖片資源、${plan.descriptions} 個說明檔，含 ${plan.localized} 段官方繁中說明。`;
   if (plan.filterPreserved.length > 0) {
     console.log(`為保留英文篩選器／市集英文名，以下名表維持英文、未改指向繁中\n${plan.filterPreserved.join('\n')}`);
