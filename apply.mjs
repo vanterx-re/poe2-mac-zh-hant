@@ -7,6 +7,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decompressUnsafe } from './lib/ooz-wasm/index.js';
 import { putTraditionalChineseInSegment } from './lib/csd.mjs';
+import { effectCategories, effectCategory, effectsVersion, reducePet } from './lib/effects.mjs';
 
 const gameApp = 'Path of Exile 2.app';
 const defaultGameDirectory = join(homedir(), 'Library/Application Support/Path of Exile 2');
@@ -61,6 +62,8 @@ const defaultPatchMode = 'english-slot-filter-safe';
 let patchMode = defaultPatchMode;
 let playLocale = patchModes[patchMode].playLocale;
 let csdLocale = patchModes[patchMode].csdLocale;
+let optimizeEffects = false;
+let pendingSwitch;
 
 function configurePatchMode(name) {
   if (!patchModes[name]) {
@@ -707,7 +710,112 @@ function hasLegacyJapaneseRedirect(index) {
   });
 }
 
-function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
+function effectPaths(index) {
+  const paths = new Set();
+  for (let cursor = 0; cursor < index.directories.length; cursor += 20) {
+    const start = index.directories.readUInt32LE(cursor + 8);
+    const size = index.directories.readUInt32LE(cursor + 12);
+    if (start + size > index.paths.length) throw new Error('Invalid GGPK path table range');
+    for (const name of parsePaths(index.paths.subarray(start, start + size))) {
+      const path = name.toLowerCase();
+      if (effectCategory(path)) paths.add(path);
+    }
+  }
+  return [...paths].sort();
+}
+
+function visitPartialAssets(index, paths, visit) {
+  const locations = locateAssets(index, paths, false);
+  const groups = new Map();
+  for (const [path, cursor] of locations) {
+    const number = index.files.readUInt32LE(cursor + 8);
+    if (!groups.has(number)) groups.set(number, []);
+    groups.get(number).push({ path, cursor });
+  }
+  for (const [number, items] of groups) {
+    const { bundle, record } = lookupPackedBundle(index, number);
+    verifyPayloadDigest(record);
+    const header = readPack(60, record.dataOffset);
+    const fullSize = header.readUInt32LE(0);
+    const count = header.readUInt32LE(36);
+    const size = header.readUInt32LE(40);
+    if (fullSize !== bundle.size || size === 0 || count !== Math.ceil(fullSize / size) ||
+        60 + count * 4 !== 12 + header.readUInt32LE(8)) {
+      throw new Error(`Invalid bundle chunk table for ${bundle.name}`);
+    }
+    const table = readPack(count * 4, record.dataOffset + 60);
+    const offsets = [];
+    let offset = 60 + count * 4;
+    for (let i = 0; i < count; i++) {
+      offsets.push(offset);
+      offset += table.readUInt32LE(i * 4);
+    }
+    if (offset !== record.dataLength) throw new Error(`Invalid bundle size for ${bundle.name}`);
+    const cache = new Map();
+    function chunk(i) {
+      if (!cache.has(i)) {
+        if (cache.size >= 128) cache.delete(cache.keys().next().value);
+        const compressed = readPack(table.readUInt32LE(i * 4), record.dataOffset + offsets[i]);
+        cache.set(i, Buffer.from(decompressUnsafe(compressed, Math.min(size, fullSize - i * size))));
+      }
+      return cache.get(i);
+    }
+    items.sort((a, b) => index.files.readUInt32LE(a.cursor + 12) - index.files.readUInt32LE(b.cursor + 12));
+    for (const { path, cursor } of items) {
+      const start = index.files.readUInt32LE(cursor + 12);
+      const end = start + index.files.readUInt32LE(cursor + 16);
+      const parts = [];
+      for (let pos = start; pos < end;) {
+        const i = Math.floor(pos / size);
+        const stop = Math.min(end, (i + 1) * size);
+        parts.push(chunk(i).subarray(pos - i * size, stop - i * size));
+        pos = stop;
+      }
+      visit(path, Buffer.concat(parts));
+    }
+  }
+}
+
+// Some monster visuals reuse player particle files. Preserve those files entirely.
+function monsterSharedEffects(index, candidates) {
+  const wanted = new Set(candidates);
+  const shared = new Set();
+  const seen = new Set();
+  let queue = [];
+  const referenceFile = /\.(ao|epk|ot|act|it|et|trl)$/;
+  for (let cursor = 0; cursor < index.directories.length; cursor += 20) {
+    const start = index.directories.readUInt32LE(cursor + 8);
+    const size = index.directories.readUInt32LE(cursor + 12);
+    for (const name of parsePaths(index.paths.subarray(start, start + size))) {
+      const path = name.toLowerCase();
+      if (/^metadata\/(?:monsters|effects\/spells\/monsters_effects|particles\/monster_effects)\//.test(path) &&
+          referenceFile.test(path) && !seen.has(path)) {
+        seen.add(path);
+        queue.push(path);
+      }
+    }
+  }
+  while (queue.length > 0) {
+    const next = [];
+    visitPartialAssets(index, queue, (path, data) => {
+      const text = (data[0] === 0xff && data[1] === 0xfe
+        ? data.subarray(2).toString('utf16le')
+        : data.toString('utf8')).toLowerCase();
+      for (const match of text.matchAll(/metadata[/\\][^"'\r\n]*?\.(?:pet|ao|epk|ot|act|it|et|trl)(?![a-z0-9_])/g)) {
+        const ref = match[0].replaceAll('\\', '/');
+        if (wanted.has(ref)) shared.add(ref);
+        else if (referenceFile.test(ref) && !seen.has(ref)) {
+          seen.add(ref);
+          next.push(ref);
+        }
+      }
+    });
+    queue = next;
+  }
+  return shared;
+}
+
+function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEffects = false) {
   return withArchive(path, revision => {
     const index = loadIndex();
     const digest = storedDigest(index.indexRecord).toString('hex');
@@ -769,6 +877,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
     }
 
     const changes = [];
+    const bundleChanges = new Map();
     const checkedDirectories = new Set([index.root.offset, index.bundleFolder.offset]);
     let localized = 0;
     let fallback = 0;
@@ -810,9 +919,82 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
       if (encoded.size !== appendAt) throw new Error(`Wrong rewritten size for ${bundle.name}`);
       index.raw.writeUInt32LE(encoded.size, bundle.sizeOffset);
       markChanged(index.raw, bundle.sizeOffset, 4);
-      changes.push({ record, parents, segments: encoded.segments });
+      const change = { record, parents, segments: encoded.segments };
+      changes.push(change);
+      bundleChanges.set(number, { change, record, parents, originalSize: bundle.size, additions, appendAt });
     }
     if (localized === 0) throw new Error('共用說明檔沒有可用的官方繁中段落');
+
+    const effectContents = new Map();
+    const effects = {
+      files: 0, removed: 0, unsupported: [],
+      categories: Object.fromEntries(Object.keys(effectCategories).map(key => [key, { files: 0, removed: 0 }])),
+    };
+    if (includeEffects) {
+      const candidates = effectPaths(index);
+      const shared = monsterSharedEffects(index, candidates);
+      effects.sharedWithMonsters = [...shared].sort();
+      const locations = locateAssets(index, candidates.filter(path => !shared.has(path)), false);
+      const effectGroups = new Map();
+      for (const [assetPath, cursor] of locations) {
+        const number = index.files.readUInt32LE(cursor + 8);
+        if (!effectGroups.has(number)) effectGroups.set(number, []);
+        effectGroups.get(number).push({ path: assetPath, cursor });
+      }
+      for (const [number, targets] of effectGroups) {
+        const existing = bundleChanges.get(number);
+        const { bundle, record, parents } = existing
+          ? { bundle: index.bundles[number], record: existing.record, parents: existing.parents }
+          : lookupPackedBundle(index, number);
+        for (const directory of parents) {
+          if (checkedDirectories.has(directory.offset)) continue;
+          verifyDirectory(directory);
+          checkedDirectories.add(directory.offset);
+        }
+        verifyPayloadDigest(record);
+        const payload = decodeRecord(record);
+        const originalSize = existing ? existing.originalSize : bundle.size;
+        if (payload.length !== originalSize) throw new Error(`Wrong bundle payload size for ${bundle.name}`);
+
+        let appendAt = existing ? existing.appendAt : bundle.size;
+        const additions = existing ? existing.additions : [];
+        let added = 0;
+        for (const target of targets) {
+          const start = index.files.readUInt32LE(target.cursor + 12);
+          const end = start + index.files.readUInt32LE(target.cursor + 16);
+          const asset = payload.subarray(start, end);
+          let result;
+          try {
+            result = reducePet(asset, target.path);
+          } catch (error) {
+            // Unknown particle formats remain untouched after game updates.
+            effects.unsupported.push(`${target.path}: ${error.message}`);
+            continue;
+          }
+          if (result.removed === 0) continue;
+          effects.files++;
+          effects.removed += result.removed;
+          effects.categories[result.category].files++;
+          effects.categories[result.category].removed += result.removed;
+          if (!prepareChanges) continue;
+          if (appendAt + result.data.length > 0xffffffff) throw new Error(`Bundle too large for ${bundle.name}`);
+          index.files.writeUInt32LE(appendAt, target.cursor + 12);
+          index.files.writeUInt32LE(result.data.length, target.cursor + 16);
+          markChanged(index.files, target.cursor + 12, 8);
+          appendAt += result.data.length;
+          additions.push(result.data);
+          effectContents.set(target.path, createHash('sha256').update(result.data).digest('hex'));
+          added++;
+        }
+        if (added === 0) continue;
+        const encoded = appendBundleContents(record, originalSize, additions);
+        if (encoded.size !== appendAt) throw new Error(`Wrong rewritten size for ${bundle.name}`);
+        index.raw.writeUInt32LE(encoded.size, bundle.sizeOffset);
+        markChanged(index.raw, bundle.sizeOffset, 4);
+        if (existing) existing.change.segments = encoded.segments;
+        else changes.push({ record, parents, segments: encoded.segments });
+      }
+    }
 
     if (changedChunks.size > 0) {
       const segments = encodeUpdatedIndex(index, changedChunks);
@@ -822,7 +1004,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false) {
       charactersRedirected: charactersRedirected(index),
       revision, digest, rootDigest, changes, redirects, descriptionChanges, localized, fallback, unmatched,
       tables, imageResources, descriptions: descriptions.length, skipped, filterPreserved,
-      filterSafety, patchMode,
+      filterSafety, patchMode, effects, effectContents,
     };
   });
 }
@@ -1003,6 +1185,7 @@ function storeReceipt(backup, build, locale, original, localizedPath, localized)
     format: 2, build, locale, patchMode, created: Date.now(),
     preservedFilterTables: [...preserveEnglishForFilters],
     ...(patchMode === 'english-slot-filter-safe' ? { preservedCharacterTable: true } : {}),
+    ...(optimizeEffects ? { effectsOptimization: effectsVersion } : {}),
     original: describeSnapshot(backup, original),
     localized: describeSnapshot(localizedPath, localized),
   };
@@ -1188,6 +1371,28 @@ function applyChanges(directory, active, build, plan, originalLocale) {
 
     console.log('重新讀取工作副本，核對繁中資源與 GGPK 索引。');
     verified = planArchive(staged, false);
+    if (optimizeEffects) {
+      withArchive(staged, () => {
+        const index = loadIndex();
+        const expected = plan.effectContents;
+        const locations = locateAssets(index, [...expected.keys()]);
+        const groups = new Map();
+        for (const [assetPath, cursor] of locations) {
+          const number = index.files.readUInt32LE(cursor + 8);
+          if (!groups.has(number)) groups.set(number, []);
+          groups.get(number).push({ assetPath, cursor });
+        }
+        for (const targets of groups.values()) {
+          const cache = new Map();
+          for (const { assetPath, cursor } of targets) {
+            const data = readIndexedAsset(index, cursor, cache);
+            if (createHash('sha256').update(data).digest('hex') !== expected.get(assetPath)) {
+              throw new Error(`特效資源讀回驗證失敗 ${assetPath}`);
+            }
+          }
+        }
+      });
+    }
     if (verified.redirects > 0 || verified.descriptionChanges > 0 || verified.digest === plan.digest ||
         verified.tables !== plan.tables || verified.imageResources !== plan.imageResources ||
         verified.descriptions !== plan.descriptions || verified.localized !== plan.localized ||
@@ -1256,12 +1461,14 @@ function main(args) {
   let mode = 'apply';
   let launch = true;
   configurePatchMode(defaultPatchMode);
+  optimizeEffects = false;
   for (let position = 0; position < args.length; position++) {
     const argument = args[position];
     if (argument === '--help' || argument === '-h') {
       console.log('PoE 2 一鍵繁中（篩選器安全）\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
         '要換回套用前的版本，執行「還原並啟動.command」。\n' +
         '--check  只檢查 GGPK 語系套用狀態\n--no-launch  切換後停在終端機\n' +
+        '--optimize-effects  套用繁中並減少指定技能的裝飾性粒子特效\n' +
         '--mode english-slot-filter-safe|japanese-slot  補丁模式（預設 english-slot-filter-safe）\n' +
         '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄');
       return;
@@ -1270,6 +1477,8 @@ function main(args) {
       mode = argument.slice(2);
     } else if (argument === '--no-launch') {
       launch = false;
+    } else if (argument === '--optimize-effects') {
+      optimizeEffects = true;
     } else if (argument === '--mode' && args[position + 1] && !args[position + 1].startsWith('--')) {
       configurePatchMode(args[++position]);
     } else if (argument === '--game-dir' && args[position + 1] && !args[position + 1].startsWith('--')) {
@@ -1278,6 +1487,7 @@ function main(args) {
       throw new Error(`無法識別的參數 ${argument}，請使用 --help 查看用法`);
     }
   }
+  if (optimizeEffects && mode === 'restore') throw new Error('--restore 不能與 --optimize-effects 同時使用');
   if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('此工具適用於 Apple Silicon 的 macOS 原生版 PoE 2');
   const directory = realpathSync(folder);
   const build = readBuild(directory);
@@ -1329,7 +1539,8 @@ function main(args) {
     // Treat missing patchMode as legacy full/narrow english-slot overlays.
     const outdatedCharacterPatch = patchMode === 'english-slot-filter-safe' && found !== undefined &&
       found.receipt.preservedCharacterTable !== true;
-    const compatiblePatch = !outdatedCharacterPatch && (receiptMode === patchMode ||
+    const sameEffects = (found?.receipt?.effectsOptimization ?? 0) === (optimizeEffects ? effectsVersion : 0);
+    const compatiblePatch = sameEffects && !outdatedCharacterPatch && (receiptMode === patchMode ||
       (patchMode === 'english-slot-filter-safe' && receiptMode === undefined && found?.receipt?.format === 2 &&
         Array.isArray(found.receipt.preservedFilterTables) &&
         [...preserveEnglishForFilters].every(name => found.receipt.preservedFilterTables.includes(name))));
@@ -1354,19 +1565,24 @@ function main(args) {
         throw new Error('找不到原始 GGPK 備份。請先執行「還原並啟動.command」，或使用官方啟動器修復遊戲檔。');
       }
       switchSnapshot(directory, active, build, current, receipt.localized, receipt.original);
+      if (!sameEffects) pendingSwitch = { directory, active, build, receipt };
       if (outdatedCharacterPatch && receiptMode === patchMode) {
         console.log('偵測到舊版繁中補丁，已先還原；將重新套用並保留英文職業資料，以避免怪物職業錯誤。');
         previousReceipt = receipt;
       } else if (!compatiblePatch) {
-        const from = receiptMode ?? 'legacy-english-slot';
-        console.log(`偵測到不同補丁模式（${from} → ${patchMode}），已先還原；將重新套用 ${patchModes[patchMode].label}。`);
+        if (!sameEffects && receiptMode === patchMode) {
+          console.log(`切換至${optimizeEffects ? '中文化＋特效優化' : '中文化'}，已先還原；將從原始檔重新套用。`);
+        } else {
+          const from = receiptMode ?? 'legacy-english-slot';
+          console.log(`偵測到不同補丁模式（${from} → ${patchMode}），已先還原；將重新套用 ${patchModes[patchMode].label}。`);
+        }
         previousReceipt = receipt;
       }
     }
   }
 
   console.log(`正在檢查 PoE 2 ${build} 的 GGPK（模式 ${patchMode}）。`);
-  const plan = planArchive(active, mode !== 'check', mode !== 'check' && !previousReceipt);
+  const plan = planArchive(active, mode !== 'check', mode !== 'check' && !previousReceipt, optimizeEffects);
   if (previousReceipt && !matchesSnapshot(plan, previousReceipt.original)) {
     throw new Error('準備套用時 GGPK 已變動。請確認遊戲與工具皆已關閉，再重新執行。');
   }
@@ -1383,8 +1599,23 @@ function main(args) {
   for (const note of plan.filterSafety?.notes ?? []) console.log(`檢核：${note}`);
   if (plan.skipped.length > 0) console.warn(`以下資料表的語系版本結構不同，已跳過\n${plan.skipped.join('\n')}`);
   const pairLabel = patchModes[patchMode].slot === 'japanese' ? '日文' : '英文';
+  if (optimizeEffects) {
+    for (const [category, label] of Object.entries(effectCategories)) {
+      const result = plan.effects.categories[category];
+      console.log(`特效優化 ${category} ${label}：${result.files} 個檔案，減少 ${result.removed} 個粒子發射器。`);
+    }
+    if (plan.effects.unsupported.length > 0) {
+      console.warn(`以下特效檔格式未支援，保留原樣\n${plan.effects.unsupported.join('\n')}`);
+    }
+    if (mode !== 'check' && plan.effects.files === 0) {
+      throw new Error('這個遊戲版本沒有可安全優化的特效。請改用「中文化」。');
+    }
+  }
   if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的${pairLabel}配對。`);
   if (plan.redirects === 0 && plan.descriptionChanges === 0) {
+    if (optimizeEffects && mode !== 'check') {
+      throw new Error('目前 GGPK 已是繁中，但缺少可驗證的還原紀錄，無法套用特效優化。請使用官方啟動器修復遊戲檔。');
+    }
     console.log(`${pairLabel}語系已套用繁中（${patchModes[patchMode].label}）。已驗證 ${coverage}`);
     if (mode === 'play' && launch) launchGame(directory, playLocale, true);
     return;
@@ -1395,6 +1626,7 @@ function main(args) {
     return;
   }
   const digest = applyChanges(directory, active, build, plan, previousReceipt?.locale ?? readOriginalLanguage(directory));
+  pendingSwitch = undefined;
   console.log(`繁中已套用到${pairLabel}語系（${patchModes[patchMode].label}）。已驗證 ${coverage}`);
   if (plan.fallback > 0) console.log(`官方包內有 ${plan.fallback} 段共用說明缺少繁中譯文。`);
   console.log(`新版索引 SHA-256 ${digest}`);
@@ -1405,5 +1637,17 @@ try {
   main(process.argv.slice(2));
 } catch (error) {
   console.error(`套用工具已停止。${error.message}`);
+  if (pendingSwitch) {
+    try {
+      const { directory, active, build, receipt } = pendingSwitch;
+      const current = fingerprint(active);
+      if (readBuild(directory) === build && matchesSnapshot(current, receipt.original)) {
+        switchSnapshot(directory, active, build, current, receipt.original, receipt.localized);
+        console.error('已恢復切換前的繁中模式。');
+      }
+    } catch (rollbackError) {
+      console.error(`無法恢復切換前的模式。${rollbackError.message}`);
+    }
+  }
   process.exitCode = 1;
 }

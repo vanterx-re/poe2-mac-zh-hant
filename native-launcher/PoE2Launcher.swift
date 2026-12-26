@@ -12,11 +12,11 @@ struct PoE2LauncherApp: App {
   var body: some Scene {
     WindowGroup {
       ContentView()
-        .frame(minWidth: 480, idealWidth: 520, minHeight: 560, idealHeight: 640)
+        .frame(minWidth: 480, idealWidth: 520, minHeight: 620, idealHeight: 700)
     }
     .windowStyle(.titleBar)
     .windowResizability(.contentSize)
-    .defaultSize(width: 520, height: 640)
+    .defaultSize(width: 520, height: 700)
     .commands {
       CommandGroup(replacing: .newItem) {}
     }
@@ -37,18 +37,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 enum LauncherAction: String {
   case restore
   case play
+  case playOptimized
 
   var flag: String {
     switch self {
     case .restore: return "--restore"
     case .play: return "--play"
+    case .playOptimized: return "--play --optimize-effects"
+    }
+  }
+
+  var arguments: [String] {
+    switch self {
+    case .restore: return ["--restore"]
+    case .play: return ["--play"]
+    case .playOptimized: return ["--play", "--optimize-effects"]
     }
   }
 
   var label: String {
     switch self {
-    case .restore: return "還原啟動"
-    case .play: return "繁中啟動"
+    case .restore: return "還原"
+    case .play: return "中文化"
+    case .playOptimized: return "中文化＋特效優化"
     }
   }
 }
@@ -233,7 +244,7 @@ final class LauncherModel: ObservableObject {
 
     let process = Process()
     process.executableURL = nodeURL
-    process.arguments = [applyURL.path, action.flag]
+    process.arguments = [applyURL.path] + action.arguments
     process.currentDirectoryURL = root
     var env = ProcessInfo.processInfo.environment
     if env["LANG"] == nil || env["LANG"]?.isEmpty == true {
@@ -413,11 +424,12 @@ struct ContentView: View {
   }
 
   private var actions: some View {
+    VStack(spacing: 12) {
     HStack(spacing: 12) {
       Button {
         model.run(.restore)
       } label: {
-        Text("還原啟動")
+        Text("還原")
           .font(.system(size: 15, weight: .bold))
           .tracking(1.2)
           .frame(maxWidth: .infinity)
@@ -429,7 +441,7 @@ struct ContentView: View {
       Button {
         model.run(.play)
       } label: {
-        Text("繁中啟動")
+        Text("中文化")
           .font(.system(size: 15, weight: .bold))
           .tracking(1.2)
           .frame(maxWidth: .infinity)
@@ -437,6 +449,20 @@ struct ContentView: View {
       }
       .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
       .disabled(model.isRunning)
+    }
+
+      Button {
+        model.run(.playOptimized)
+      } label: {
+        Text("中文化＋特效優化")
+          .font(.system(size: 15, weight: .bold))
+          .tracking(1.2)
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 14)
+      }
+      .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
+      .disabled(model.isRunning)
+      .help("套用繁中，並減少部分技能的裝飾性粒子特效；保留主要技能與範圍提示。")
     }
   }
 

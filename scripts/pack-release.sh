@@ -12,6 +12,7 @@ zip_path="$out_dir/PoE2-Mac-ZhHant.zip"
 
 need=(
   apply.mjs
+  lib/effects.mjs
   runtime/node
   lib/ggpk-fileops
   繁中遊玩.command
