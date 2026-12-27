@@ -94,6 +94,7 @@ struct CustomEffectOption: Identifiable {
     .init(id: "character", title: "減少角色增益與日常小效果", detail: "精簡增益、升級與水花效果，並關閉腳步粒子。"),
   ]
 
+  static let scenePreset = scene + additional.filter { ["distortion", "league"].contains($0.id) }
   static let all = scene + additional
   static let allIDs = all.map(\.id) + ["basic", "skills"]
 }
@@ -824,8 +825,11 @@ struct CustomOptimizationView: View {
         Button("全部優化") {
           selected = Set(CustomEffectOption.all.map(\.id) + ["skills"])
         }
+        Button("建議優化") {
+          selected = Set(CustomEffectOption.scenePreset.map(\.id) + ["basic"])
+        }
         Button("只優化場景") {
-          selected = Set((CustomEffectOption.scene + CustomEffectOption.additional.filter { ["distortion", "league"].contains($0.id) }).map(\.id))
+          selected = Set(CustomEffectOption.scenePreset.map(\.id))
         }
         Button("基本優化") {
           selected = ["basic"]
