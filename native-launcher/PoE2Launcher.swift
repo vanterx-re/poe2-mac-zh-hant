@@ -486,7 +486,7 @@ struct ContentView: View {
         .foregroundStyle(ink)
         .multilineTextAlignment(.center)
 
-      Text("Mac · 篩選器安全版")
+      Text("mac os 專用")
         .font(.system(size: 12, weight: .semibold, design: .serif).italic())
         .tracking(3)
         .foregroundStyle(brassDeep)
