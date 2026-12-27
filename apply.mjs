@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { decompressUnsafe } from './lib/ooz-wasm/index.js';
 import { putTraditionalChineseInSegment } from './lib/csd.mjs';
 import { effectCategories, effectCategory, effectsVersion, reducePet } from './lib/effects.mjs';
+import { addChineseFonts, chineseFont, japaneseFontVersion, japaneseUISettings } from './lib/fonts.mjs';
 
 const gameApp = 'Path of Exile 2.app';
 const defaultGameDirectory = join(homedir(), 'Library/Application Support/Path of Exile 2');
@@ -941,6 +942,56 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
     }
     if (localized === 0) throw new Error('共用說明檔沒有可用的官方繁中段落');
 
+    let fontChanges = 0;
+    let fontContent = null;
+    if (patchModes[patchMode].slot === 'japanese') {
+      const fontLocations = locateAssets(index, [japaneseUISettings, chineseFont]);
+      const cursor = fontLocations.get(japaneseUISettings);
+      const number = index.files.readUInt32LE(cursor + 8);
+      const existing = bundleChanges.get(number);
+      const { bundle, record, parents } = existing
+        ? { bundle: index.bundles[number], record: existing.record, parents: existing.parents }
+        : lookupPackedBundle(index, number);
+      for (const directory of parents) {
+        if (checkedDirectories.has(directory.offset)) continue;
+        verifyDirectory(directory);
+        checkedDirectories.add(directory.offset);
+      }
+      verifyPayloadDigest(record);
+      const payload = decodeRecord(record);
+      const originalSize = existing ? existing.originalSize : bundle.size;
+      if (payload.length !== originalSize) throw new Error(`Wrong bundle payload size for ${bundle.name}`);
+      const start = index.files.readUInt32LE(cursor + 12);
+      const end = start + index.files.readUInt32LE(cursor + 16);
+      if (end > payload.length) throw new Error(`Asset range outside bundle for ${japaneseUISettings}`);
+      const result = addChineseFonts(payload.subarray(start, end));
+      fontContent = createHash('sha256').update(result.data).digest('hex');
+      if (result.changed) {
+        fontChanges++;
+        if (prepareChanges) {
+          const appendAt = existing ? existing.appendAt : bundle.size;
+          if (appendAt + result.data.length > 0xffffffff) throw new Error(`Bundle too large for ${bundle.name}`);
+          const additions = existing ? existing.additions : [];
+          additions.push(result.data);
+          index.files.writeUInt32LE(appendAt, cursor + 12);
+          index.files.writeUInt32LE(result.data.length, cursor + 16);
+          markChanged(index.files, cursor + 12, 8);
+          const encoded = appendBundleContents(record, originalSize, additions);
+          if (encoded.size !== appendAt + result.data.length) throw new Error(`Wrong rewritten size for ${bundle.name}`);
+          index.raw.writeUInt32LE(encoded.size, bundle.sizeOffset);
+          markChanged(index.raw, bundle.sizeOffset, 4);
+          if (existing) {
+            existing.change.segments = encoded.segments;
+            existing.appendAt = encoded.size;
+          } else {
+            const change = { record, parents, segments: encoded.segments };
+            changes.push(change);
+            bundleChanges.set(number, { change, record, parents, originalSize, additions, appendAt: encoded.size });
+          }
+        }
+      }
+    }
+
     const effectContents = new Map();
     const effects = {
       files: 0, removed: 0, unsupported: [],
@@ -1020,7 +1071,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
       charactersRedirected: charactersRedirected(index),
       revision, digest, rootDigest, changes, redirects, descriptionChanges, localized, fallback, unmatched,
       tables, imageResources, descriptions: descriptions.length, skipped, filterPreserved,
-      filterSafety, patchMode, effects, effectContents,
+      filterSafety, patchMode, effects, effectContents, fontChanges, fontContent,
     };
   });
 }
@@ -1202,6 +1253,7 @@ function storeReceipt(backup, build, locale, original, localizedPath, localized)
     preservedFilterTables: [...preserveEnglishForFilters],
     ...(patchMode === 'english-slot-filter-safe' ? { preservedCharacterTable: true } : {}),
     ...(optimizeEffects ? { effectsOptimization: effectsVersion } : {}),
+    ...(patchMode === 'japanese-slot' ? { japaneseFontFix: japaneseFontVersion } : {}),
     original: describeSnapshot(backup, original),
     localized: describeSnapshot(localizedPath, localized),
   };
@@ -1409,7 +1461,8 @@ function applyChanges(directory, active, build, plan, originalLocale) {
         }
       });
     }
-    if (verified.redirects > 0 || verified.descriptionChanges > 0 || verified.digest === plan.digest ||
+    if (verified.redirects > 0 || verified.descriptionChanges > 0 || verified.fontChanges > 0 ||
+        verified.fontContent !== plan.fontContent || verified.digest === plan.digest ||
         verified.tables !== plan.tables || verified.imageResources !== plan.imageResources ||
         verified.descriptions !== plan.descriptions || verified.localized !== plan.localized ||
         verified.skipped.join('\n') !== plan.skipped.join('\n') ||
@@ -1556,7 +1609,9 @@ function main(args) {
     const outdatedCharacterPatch = patchMode === 'english-slot-filter-safe' && found !== undefined &&
       found.receipt.preservedCharacterTable !== true;
     const sameEffects = (found?.receipt?.effectsOptimization ?? 0) === (optimizeEffects ? effectsVersion : 0);
-    const compatiblePatch = sameEffects && !outdatedCharacterPatch && (receiptMode === patchMode ||
+    const outdatedJapaneseFonts = patchMode === 'japanese-slot' && found !== undefined &&
+      receiptMode === 'japanese-slot' && found.receipt.japaneseFontFix !== japaneseFontVersion;
+    const compatiblePatch = sameEffects && !outdatedCharacterPatch && !outdatedJapaneseFonts && (receiptMode === patchMode ||
       (patchMode === 'english-slot-filter-safe' && receiptMode === undefined && found?.receipt?.format === 2 &&
         Array.isArray(found.receipt.preservedFilterTables) &&
         [...preserveEnglishForFilters].every(name => found.receipt.preservedFilterTables.includes(name))));
@@ -1581,8 +1636,11 @@ function main(args) {
         throw new Error('找不到原始 GGPK 備份。請先執行「還原並啟動.command」，或使用官方啟動器修復遊戲檔。');
       }
       switchSnapshot(directory, active, build, current, receipt.localized, receipt.original);
-      if (!sameEffects || receiptMode !== patchMode) pendingSwitch = { directory, active, build, receipt };
-      if (outdatedCharacterPatch && receiptMode === patchMode) {
+      if (!sameEffects || receiptMode !== patchMode || outdatedJapaneseFonts) pendingSwitch = { directory, active, build, receipt };
+      if (outdatedJapaneseFonts) {
+        console.log('偵測到舊版日文全中文化，已先還原；將重新套用並加入繁中字型，以避免顯示文字時閃退。');
+        previousReceipt = receipt;
+      } else if (outdatedCharacterPatch && receiptMode === patchMode) {
         console.log('偵測到舊版繁中補丁，已先還原；將重新套用並保留英文職業資料，以避免怪物職業錯誤。');
         previousReceipt = receipt;
       } else if (!compatiblePatch) {
@@ -1628,7 +1686,8 @@ function main(args) {
     }
   }
   if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的${pairLabel}配對。`);
-  if (plan.redirects === 0 && plan.descriptionChanges === 0) {
+  if (plan.fontChanges > 0) console.log('日文全中文化將加入遊戲內建的繁中字型 Noto Sans CJK TC。');
+  if (plan.redirects === 0 && plan.descriptionChanges === 0 && plan.fontChanges === 0) {
     if (optimizeEffects && mode !== 'check') {
       throw new Error('目前 GGPK 已是繁中，但缺少可驗證的還原紀錄，無法套用特效優化。請使用官方啟動器修復遊戲檔。');
     }
