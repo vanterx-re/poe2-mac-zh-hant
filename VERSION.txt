@@ -1,4 +1,4 @@
-1.0.5-english-slot-filter-safe
+1.0.7-english-slot-filter-safe
 
 Default mode: english-slot-filter-safe
 - Launch: --language=en-US
