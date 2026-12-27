@@ -92,9 +92,13 @@ struct CustomEffectOption: Identifiable {
     .init(id: "distortion", title: "關閉畫面扭曲與模糊", detail: "關閉畫面扭曲、景深模糊與放射狀模糊。"),
     .init(id: "league", title: "減少裂隙、深淵等玩法的環境裝飾", detail: "減少裂隙、深淵等玩法的背景粒子，保留範圍與危險提示。"),
     .init(id: "character", title: "減少角色增益與日常小效果", detail: "精簡增益、升級與水花效果，並關閉腳步粒子。"),
+    .init(id: "moderate", title: "溫和減少技能裝飾粒子", detail: "適度減少煙霧、火花與碎屑，保留技能主體和範圍提示。"),
+    .init(id: "decals", title: "減少玩家技能的地面痕跡", detail: "減少燒焦、刮痕等裝飾痕跡，保留怪物的攻擊提示。"),
+    .init(id: "vegetation", title: "減少場景裝飾草地與小植物", detail: "隱藏部分不影響通行的草地、花朵與落葉。"),
+    .init(id: "wind", title: "關閉玩家技能的風場效果", detail: "關閉玩家技能使周圍草地與裝飾物晃動的效果。"),
   ]
 
-  static let scenePreset = scene + additional.filter { ["distortion", "league"].contains($0.id) }
+  static let scenePreset = scene + additional.filter { ["distortion", "league", "vegetation"].contains($0.id) }
   static let all = scene + additional
   static let allIDs = all.map(\.id) + ["basic", "skills"]
 }
@@ -772,7 +776,7 @@ struct CustomOptimizationView: View {
   }
 
   private func optionList(_ options: [CustomEffectOption]) -> some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: 11) {
       ForEach(options) { option in
         Toggle(isOn: Binding(
           get: { selected.contains(option.id) },
@@ -842,8 +846,8 @@ struct CustomOptimizationView: View {
       Divider()
 
       HStack(alignment: .top, spacing: 24) {
-        optionList(CustomEffectOption.scene)
-        optionList(CustomEffectOption.additional)
+        optionList(Array(CustomEffectOption.all.prefix(8)))
+        optionList(Array(CustomEffectOption.all.dropFirst(8)))
       }
 
       Divider()
