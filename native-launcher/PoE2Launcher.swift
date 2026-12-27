@@ -106,9 +106,10 @@ struct CustomEffectOption: Identifiable {
     .init(id: "decals", title: "減少玩家技能的地面痕跡", detail: "減少燒焦、刮痕等裝飾痕跡，保留怪物的攻擊提示。"),
     .init(id: "vegetation", title: "減少場景裝飾草地與小植物", detail: "隱藏部分不影響通行的草地、花朵與落葉。"),
     .init(id: "wind", title: "關閉玩家技能的風場效果", detail: "關閉玩家技能使周圍草地與裝飾物晃動的效果。"),
+    .init(id: "lights", title: "減少場景裝飾火光的動態光源", detail: "移除小蠟燭的微弱光源，縮小火把、火盆等裝飾光源的範圍；保留角色與怪物攻擊的照明。"),
   ]
 
-  static let scenePreset = scene + additional.filter { ["distortion", "league", "vegetation"].contains($0.id) }
+  static let scenePreset = scene + additional.filter { ["distortion", "league", "vegetation", "lights"].contains($0.id) }
   static let all = scene + additional
   static let allIDs = all.map(\.id) + ["basic", "skills"]
 }
