@@ -1,6 +1,6 @@
 # PoE 2 Mac 一鍵繁中（篩選器安全版 · 英文槽）
 
-> **本機版標記：`1.0.10-english-slot-filter-safe`**（非上游正式 Release）。預設把官方繁中套進**英文語系槽的 UI 表**，啟動 `--language=en-US`；**篩選器／市集名表維持英文**（`baseitemtypes`／`itemclasses`／`mods`／`words`）。NeverSink／FilterBlade 英文條件與市集英文搜尋可並用；選單／任務／詞綴說明偏繁中，**物品基底顯示名多半仍英文**。可用 `--mode japanese-slot` 改回日文槽。請勿用「更新工具」覆蓋回上游正式版。
+> **本機版標記：`1.0.11-english-slot-filter-safe`**（非上游正式 Release）。預設把官方繁中套進**英文語系槽的 UI 表**，啟動 `--language=en-US`；**篩選器／市集名表維持英文**（`baseitemtypes`／`itemclasses`／`mods`／`words`）。NeverSink／FilterBlade 英文條件與市集英文搜尋可並用；選單／任務／詞綴說明偏繁中，**物品基底顯示名多半仍英文**。可用 `--mode japanese-slot` 改回日文槽。請勿用「更新工具」覆蓋回上游正式版。
 
 > **使用風險與後果自負。** 這是會修改本機 `Content.ggpk` 的獨立社群工具。GGG 得依使用條款限制帳號存取、停權或終止帳號。若發生帳號處置、檔案損毀或資料遺失，使用者須自行承擔後果。在適用法律允許的範圍內，作者與貢獻者對上述後果的責任予以排除。 [免責聲明](免責聲明.md) · [GGG 官方使用條款](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy)
 
