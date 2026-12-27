@@ -32,6 +32,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     true
   }
+
+  func applicationWillTerminate(_ notification: Notification) {
+    if let directory = LauncherUpdater.downloadDirectory {
+      try? FileManager.default.removeItem(at: directory)
+    }
+  }
+
+  func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+    LauncherUpdater.installationInProgress ? .terminateCancel : .terminateNow
+  }
 }
 
 enum LauncherAction: String {
@@ -235,6 +245,38 @@ final class LauncherModel: ObservableObject {
     return nil
   }
 
+  func rootForUpdate(prompt: Bool = false) -> URL? {
+    if let env = ProcessInfo.processInfo.environment["POE2_ZH_TOOL_ROOT"], !env.isEmpty {
+      let candidate = URL(fileURLWithPath: env, isDirectory: true)
+      if isToolRoot(candidate) { return candidate }
+    }
+    let bundle = Bundle.main.bundleURL
+    if bundle.pathExtension == "app" && !isTranslocated {
+      let parent = bundle.deletingLastPathComponent()
+      if isToolRoot(parent) { return parent }
+    }
+    if let root = toolRoot { return root }
+    return prompt ? promptForToolRoot() : nil
+  }
+
+  func rememberUpdatedRoot(_ root: URL) {
+    rememberToolRoot(root)
+  }
+
+  func setUpdateStatus(_ text: String) {
+    isRunning = true
+    status = .running(text)
+  }
+
+  func finishUpdateWithError() {
+    isRunning = false
+    status = .err("更新失敗")
+  }
+
+  func appendUpdateLog(_ text: String, error: Bool = false) {
+    append(text, isError: error)
+  }
+
   func clearQuarantine(at root: URL) {
     let names = [
       "啟動器.command",
@@ -268,7 +310,7 @@ final class LauncherModel: ObservableObject {
   }
 
   func run(_ action: LauncherAction, customOptions: [String] = []) {
-    guard !isRunning else { return }
+    guard !isRunning, !LauncherUpdater.shared.isUpdating else { return }
     let isCustom = action == .playCustom || action == .playJapaneseFullCustom
     if isCustom && customOptions.isEmpty { return }
     let arguments = action.arguments + (isCustom ? ["--custom-effects", customOptions.joined(separator: ",")] : [])
@@ -418,6 +460,7 @@ final class LauncherModel: ObservableObject {
 
 struct ContentView: View {
   @StateObject private var model = LauncherModel()
+  @ObservedObject private var updater = LauncherUpdater.shared
 
   private let ink = Color(red: 0x14 / 255, green: 0x35 / 255, blue: 0x2f / 255)
   private let inkSoft = Color(red: 0x2a / 255, green: 0x53 / 255, blue: 0x4a / 255)
@@ -440,6 +483,14 @@ struct ContentView: View {
       }
       .padding(.horizontal, 28)
       .padding(.vertical, 20)
+    }
+    .overlay(alignment: .topTrailing) {
+      updateButton
+        .padding(.top, 16)
+        .padding(.trailing, 16)
+    }
+    .onAppear {
+      updater.checkOnStartup(model)
     }
     .sheet(isPresented: $model.showingCustom) {
       CustomOptimizationView(save: { settings in
@@ -484,6 +535,33 @@ struct ContentView: View {
       )
       .ignoresSafeArea()
     }
+  }
+
+  private var updateButton: some View {
+    let highlighted = updater.available != nil
+    let disabled = model.isRunning || updater.phase != .idle
+    return Button {
+      updater.manualCheck(model)
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: "arrow.triangle.2.circlepath")
+        Text(updater.buttonTitle)
+      }
+      .font(.system(size: 12, weight: .semibold))
+      .foregroundStyle(highlighted ? Color.white : jade)
+      .padding(.horizontal, 11)
+      .padding(.vertical, 6)
+      .background(
+        Capsule().fill(highlighted ? jade : Color.white.opacity(0.75))
+      )
+      .overlay(
+        Capsule().stroke(jade.opacity(highlighted ? 0 : 0.3), lineWidth: 1)
+      )
+      .opacity(disabled ? 0.6 : 1)
+    }
+    .buttonStyle(.plain)
+    .disabled(disabled)
+    .help("檢查並安裝啟動器的新版本")
   }
 
   private var brand: some View {
@@ -651,7 +729,7 @@ struct ContentView: View {
           .tracking(1.5)
           .foregroundStyle(inkSoft)
         Spacer()
-        Text("本機 · 不連外網")
+        Text("僅連線檢查更新")
           .font(.system(size: 11))
           .foregroundStyle(inkSoft.opacity(0.8))
       }

@@ -12,6 +12,7 @@ zip_path="$out_dir/PoE2-Mac-ZhHant.zip"
 
 need=(
   apply.mjs
+  native-launcher/LauncherUpdater.swift
   lib/effects.mjs
   lib/custom-effects.mjs
   lib/additional-effects.mjs
@@ -48,6 +49,7 @@ done
   --exclude '.git/' \
   --exclude '.DS_Store' \
   --exclude 'dist/' \
+  --exclude '/.poe2-update.*' \
   --exclude '*.ggpk' \
   --exclude '*.ggpk.*' \
   --exclude '*.zip' \

@@ -16,6 +16,7 @@ print -- "Building native launcher → $app_path"
 
 /usr/bin/swiftc \
   "$script_dir/PoE2Launcher.swift" \
+  "$script_dir/LauncherUpdater.swift" \
   -sdk "$sdk" \
   -target "$target" \
   -parse-as-library \
