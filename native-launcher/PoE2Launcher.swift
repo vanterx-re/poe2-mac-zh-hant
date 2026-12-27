@@ -40,6 +40,8 @@ enum LauncherAction: String {
   case playOptimized
   case playJapaneseFull
   case playJapaneseFullOptimized
+  case playCustom
+  case playJapaneseFullCustom
 
   var flag: String {
     arguments.joined(separator: " ")
@@ -52,6 +54,8 @@ enum LauncherAction: String {
     case .playOptimized: return ["--play", "--optimize-effects"]
     case .playJapaneseFull: return ["--play", "--mode", "japanese-slot"]
     case .playJapaneseFullOptimized: return ["--play", "--mode", "japanese-slot", "--optimize-effects"]
+    case .playCustom: return ["--play"]
+    case .playJapaneseFullCustom: return ["--play", "--mode", "japanese-slot"]
     }
   }
 
@@ -62,8 +66,24 @@ enum LauncherAction: String {
     case .playOptimized: return "蓋英文中文化＋特效優化（市集英文）"
     case .playJapaneseFull: return "蓋日文全中文化（市集日文）"
     case .playJapaneseFullOptimized: return "蓋日文全中文化＋特效優化（市集日文）"
+    case .playCustom: return "蓋英文中文化＋自訂特效優化（市集英文）"
+    case .playJapaneseFullCustom: return "蓋日文全中文化＋自訂特效優化（市集日文）"
     }
   }
+}
+
+struct CustomEffectOption: Identifiable {
+  let id: String
+  let title: String
+  let detail: String
+
+  static let scene: [CustomEffectOption] = [
+    .init(id: "delirium", title: "關閉譫妄迷霧", detail: "移除譫妄的迷霧、灰階畫面與灰燼，保留指示方向的效果。"),
+    .init(id: "blood", title: "減少血跡噴濺", detail: "大幅減少擊中與死亡時的血跡噴濺。"),
+    .init(id: "bloom", title: "關閉泛光（Bloom）", detail: "強制移除畫面中的泛光效果。"),
+    .init(id: "environment", title: "關閉環境微粒與天氣", detail: "移除飄浮灰塵、雨雪、火焰與餘燼等環境效果。"),
+    .init(id: "darkness", title: "關閉地城暗角與暗霧（Darkness）", detail: "移除畫面邊緣的暗角，以及遮蔽地城視野的霧。"),
+  ]
 }
 
 enum RunState: Equatable {
@@ -84,6 +104,7 @@ final class LauncherModel: ObservableObject {
   @Published var status: RunState = .idle
   @Published var lines: [LogLine] = []
   @Published private(set) var isRunning = false
+  @Published var showingCustom = false
 
   private var process: Process?
   private let maxLines = 400
@@ -188,8 +209,11 @@ final class LauncherModel: ObservableObject {
     task.waitUntilExit()
   }
 
-  func run(_ action: LauncherAction) {
+  func run(_ action: LauncherAction, customOptions: [String] = []) {
     guard !isRunning else { return }
+    let isCustom = action == .playCustom || action == .playJapaneseFullCustom
+    if isCustom && customOptions.isEmpty { return }
+    let arguments = action.arguments + (isCustom ? ["--custom-effects", customOptions.joined(separator: ",")] : [])
 
     var root = toolRoot
     if root == nil {
@@ -242,11 +266,11 @@ final class LauncherModel: ObservableObject {
     lines = []
     isRunning = true
     status = .running(action.label)
-    append("—— 開始：\(action.label)（apply.mjs \(action.flag)）——", isError: false)
+    append("—— 開始：\(action.label)（apply.mjs \(arguments.joined(separator: " "))）——", isError: false)
 
     let process = Process()
     process.executableURL = nodeURL
-    process.arguments = [applyURL.path] + action.arguments
+    process.arguments = [applyURL.path] + arguments
     process.currentDirectoryURL = root
     var env = ProcessInfo.processInfo.environment
     if env["LANG"] == nil || env["LANG"]?.isEmpty == true {
@@ -350,7 +374,7 @@ struct ContentView: View {
   var body: some View {
     ZStack {
       background
-      VStack(spacing: 22) {
+      VStack(spacing: 16) {
         brand
         actions
         statusRow
@@ -358,7 +382,15 @@ struct ContentView: View {
         footer
       }
       .padding(.horizontal, 28)
-      .padding(.vertical, 28)
+      .padding(.vertical, 20)
+    }
+    .sheet(isPresented: $model.showingCustom) {
+      CustomOptimizationView { action, options in
+        model.showingCustom = false
+        model.run(action, customOptions: options)
+      } cancel: {
+        model.showingCustom = false
+      }
     }
   }
 
@@ -478,6 +510,19 @@ struct ContentView: View {
       .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
       .disabled(model.isRunning)
       .help("將日文版替換為繁體中文，物品名稱也會顯示中文，並減少部分技能的裝飾性粒子特效。")
+
+      Button {
+        model.showingCustom = true
+      } label: {
+        Text("自訂特效優化…")
+          .font(.system(size: 15, weight: .bold))
+          .lineLimit(1)
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 14)
+      }
+      .buttonStyle(RestoreButtonStyle(ink: ink, disabled: model.isRunning))
+      .disabled(model.isRunning)
+      .help("選擇中文化方式，以及要關閉或減少的畫面特效。")
     }
   }
 
@@ -542,7 +587,7 @@ struct ContentView: View {
           .textSelection(.enabled)
           .padding(12)
         }
-        .frame(minHeight: 180, idealHeight: 220, maxHeight: 280)
+        .frame(minHeight: 120, idealHeight: 180, maxHeight: 280)
         .background(ink.opacity(0.05))
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
@@ -612,5 +657,146 @@ struct PlayButtonStyle: ButtonStyle {
       .opacity(disabled ? 0.45 : 1)
       .scaleEffect(configuration.isPressed && !disabled ? 0.98 : 1)
       .animation(.easeOut(duration: 0.15), value: configuration.isPressed)
+  }
+}
+
+final class CustomOptimizationDraft: ObservableObject {
+  @Published var selected: Set<String>
+  @Published var useJapanese: Bool
+
+  init() {
+    let defaults = UserDefaults.standard
+    let saved = defaults.string(forKey: "customOptimization.options")
+      ?? "delirium,blood,bloom,environment,darkness,skills"
+    let valid = Set(CustomEffectOption.scene.map(\.id) + ["basic", "skills"])
+    var values = Set(saved.split(separator: ",").map(String.init)).intersection(valid)
+    if values.contains("basic") && values.contains("skills") { values.remove("basic") }
+    selected = values
+    useJapanese = defaults.bool(forKey: "customOptimization.japanese")
+  }
+}
+
+struct CustomOptimizationView: View {
+  let apply: (LauncherAction, [String]) -> Void
+  let cancel: () -> Void
+
+  @StateObject private var draft = CustomOptimizationDraft()
+
+  private var selected: Set<String> {
+    get { draft.selected }
+    nonmutating set { draft.selected = newValue }
+  }
+
+  private let ink = Color(red: 0x14 / 255, green: 0x35 / 255, blue: 0x2f / 255)
+
+  private var orderedOptions: [String] {
+    (CustomEffectOption.scene.map(\.id) + ["basic", "skills"]).filter { selected.contains($0) }
+  }
+
+  private var skillMode: Binding<String> {
+    Binding(
+      get: {
+        if selected.contains("skills") { return "skills" }
+        if selected.contains("basic") { return "basic" }
+        return "none"
+      },
+      set: { value in
+        selected.remove("skills")
+        selected.remove("basic")
+        if value != "none" { selected.insert(value) }
+      }
+    )
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 16) {
+      Text("自訂特效優化")
+        .font(.system(size: 24, weight: .bold, design: .serif))
+        .foregroundStyle(ink)
+
+      Picker("中文化方式", selection: $draft.useJapanese) {
+        Text("蓋英文中文化（市集英文）").tag(false)
+        Text("蓋日文全中文化（市集日文）").tag(true)
+      }
+      .pickerStyle(.menu)
+
+      HStack(spacing: 8) {
+        Button("全部優化") {
+          selected = Set(CustomEffectOption.scene.map(\.id) + ["skills"])
+        }
+        Button("只優化場景") {
+          selected = Set(CustomEffectOption.scene.map(\.id))
+        }
+        Button("基本優化") {
+          selected = ["basic"]
+        }
+        Button("全部取消") {
+          selected = []
+        }
+      }
+
+      Divider()
+
+      VStack(alignment: .leading, spacing: 12) {
+        ForEach(CustomEffectOption.scene) { option in
+          Toggle(isOn: Binding(
+            get: { selected.contains(option.id) },
+            set: { enabled in
+              if enabled { selected.insert(option.id) }
+              else { selected.remove(option.id) }
+            }
+          )) {
+            VStack(alignment: .leading, spacing: 2) {
+              Text(option.title).font(.system(size: 14, weight: .semibold))
+              Text(option.detail).font(.system(size: 12)).foregroundStyle(.secondary)
+            }
+          }
+          .toggleStyle(.checkbox)
+        }
+      }
+
+      Divider()
+
+      VStack(alignment: .leading, spacing: 6) {
+        Picker("技能粒子", selection: skillMode) {
+          Text("保留原樣").tag("none")
+          Text("基本優化").tag("basic")
+          Text("只保留主要輪廓").tag("skills")
+        }
+        .pickerStyle(.segmented)
+        Text("精簡技能粒子時，會保留主要技能形狀、範圍提示，以及怪物共用的技能特效。")
+          .font(.system(size: 12))
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+
+      Text("套用時會從原始遊戲檔重新建立所選設定。要恢復全部原始畫面，可使用「還原原版（更新遊戲用）」。")
+        .font(.system(size: 12))
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+
+      HStack {
+        if selected.isEmpty {
+          Text("請至少選擇一項優化。")
+            .font(.system(size: 12))
+            .foregroundStyle(.secondary)
+        }
+        Spacer()
+        Button("取消", action: cancel)
+          .keyboardShortcut(.cancelAction)
+        Button("套用並啟動遊戲") {
+          let options = orderedOptions
+          UserDefaults.standard.set(options.joined(separator: ","), forKey: "customOptimization.options")
+          UserDefaults.standard.set(draft.useJapanese, forKey: "customOptimization.japanese")
+          apply(draft.useJapanese ? .playJapaneseFullCustom : .playCustom, options)
+        }
+        .keyboardShortcut(.defaultAction)
+        .disabled(selected.isEmpty)
+      }
+    }
+    .padding(24)
+    .frame(width: 500)
+    .background(Color(red: 0xf4 / 255, green: 0xf7 / 255, blue: 0xf3 / 255))
+    .preferredColorScheme(.light)
   }
 }
