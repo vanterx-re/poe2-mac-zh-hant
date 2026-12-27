@@ -86,6 +86,32 @@ struct CustomEffectOption: Identifiable {
   ]
 }
 
+struct SavedCustomOptimization {
+  let japanese: Bool
+  let options: [String]
+
+  static func load() -> SavedCustomOptimization? {
+    let defaults = UserDefaults.standard
+    guard let saved = defaults.string(forKey: "customOptimization.options") else { return nil }
+    let values = Set(saved.split(separator: ",").map(String.init))
+    let options = (CustomEffectOption.scene.map(\.id) + ["basic", "skills"]).filter { values.contains($0) }
+    guard !options.isEmpty, !(values.contains("basic") && values.contains("skills")) else { return nil }
+    return SavedCustomOptimization(
+      japanese: defaults.bool(forKey: "customOptimization.japanese"),
+      options: options
+    )
+  }
+
+  func save() {
+    UserDefaults.standard.set(options.joined(separator: ","), forKey: "customOptimization.options")
+    UserDefaults.standard.set(japanese, forKey: "customOptimization.japanese")
+  }
+
+  var action: LauncherAction {
+    japanese ? .playJapaneseFullCustom : .playCustom
+  }
+}
+
 enum RunState: Equatable {
   case idle
   case running(String)
@@ -105,6 +131,21 @@ final class LauncherModel: ObservableObject {
   @Published var lines: [LogLine] = []
   @Published private(set) var isRunning = false
   @Published var showingCustom = false
+  @Published var savedCustom = SavedCustomOptimization.load()
+
+  func saveCustom(_ settings: SavedCustomOptimization) {
+    settings.save()
+    savedCustom = settings
+  }
+
+  func runSavedCustom() {
+    guard !isRunning else { return }
+    guard let settings = savedCustom else {
+      showingCustom = true
+      return
+    }
+    run(settings.action, customOptions: settings.options)
+  }
 
   private var process: Process?
   private let maxLines = 400
@@ -374,7 +415,7 @@ struct ContentView: View {
   var body: some View {
     ZStack {
       background
-      VStack(spacing: 16) {
+      VStack(spacing: 12) {
         brand
         actions
         statusRow
@@ -385,12 +426,16 @@ struct ContentView: View {
       .padding(.vertical, 20)
     }
     .sheet(isPresented: $model.showingCustom) {
-      CustomOptimizationView { action, options in
+      CustomOptimizationView(save: { settings in
+        model.saveCustom(settings)
         model.showingCustom = false
-        model.run(action, customOptions: options)
-      } cancel: {
+      }, apply: { settings in
+        model.saveCustom(settings)
         model.showingCustom = false
-      }
+        model.run(settings.action, customOptions: settings.options)
+      }, cancel: {
+        model.showingCustom = false
+      })
     }
   }
 
@@ -463,11 +508,11 @@ struct ContentView: View {
       .lineLimit(1)
       .minimumScaleFactor(0.8)
       .frame(maxWidth: .infinity)
-      .padding(.vertical, 14)
+      .padding(.vertical, 11)
   }
 
   private var actions: some View {
-    VStack(spacing: 12) {
+    VStack(spacing: 9) {
       Button {
         model.run(.restore)
       } label: {
@@ -518,12 +563,45 @@ struct ContentView: View {
           .font(.system(size: 15, weight: .bold))
           .lineLimit(1)
           .frame(maxWidth: .infinity)
-          .padding(.vertical, 14)
+          .padding(.vertical, 11)
       }
       .buttonStyle(RestoreButtonStyle(ink: ink, disabled: model.isRunning))
       .disabled(model.isRunning)
       .help("選擇中文化方式，以及要關閉或減少的畫面特效。")
+
+      Button {
+        model.runSavedCustom()
+      } label: {
+        Text(savedCustomLabel)
+          .font(.system(size: 15, weight: .bold))
+          .lineLimit(1)
+          .minimumScaleFactor(0.8)
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 11)
+      }
+      .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
+      .disabled(model.isRunning)
+      .help(savedCustomHelp)
     }
+  }
+
+  private var savedCustomLabel: String {
+    guard let settings = model.savedCustom else { return "自訂中文化＋特效優化" }
+    return settings.japanese
+      ? "自訂中文化＋特效優化（市集日文）"
+      : "自訂中文化＋特效優化（市集英文）"
+  }
+
+  private var savedCustomHelp: String {
+    guard let settings = model.savedCustom else {
+      return "先選擇並儲存自訂特效，之後可直接使用這個按鈕啟動遊戲。"
+    }
+    let names = settings.options.map { id -> String in
+      if id == "basic" { return "基本技能特效優化" }
+      if id == "skills" { return "技能粒子只保留主要輪廓" }
+      return CustomEffectOption.scene.first(where: { $0.id == id })?.title ?? id
+    }
+    return "使用已儲存的設定啟動遊戲：" + names.joined(separator: "、")
   }
 
   private var statusRow: some View {
@@ -677,7 +755,8 @@ final class CustomOptimizationDraft: ObservableObject {
 }
 
 struct CustomOptimizationView: View {
-  let apply: (LauncherAction, [String]) -> Void
+  let save: (SavedCustomOptimization) -> Void
+  let apply: (SavedCustomOptimization) -> Void
   let cancel: () -> Void
 
   @StateObject private var draft = CustomOptimizationDraft()
@@ -784,11 +863,12 @@ struct CustomOptimizationView: View {
         Spacer()
         Button("取消", action: cancel)
           .keyboardShortcut(.cancelAction)
+        Button("儲存設定") {
+          save(SavedCustomOptimization(japanese: draft.useJapanese, options: orderedOptions))
+        }
+        .disabled(selected.isEmpty)
         Button("套用並啟動遊戲") {
-          let options = orderedOptions
-          UserDefaults.standard.set(options.joined(separator: ","), forKey: "customOptimization.options")
-          UserDefaults.standard.set(draft.useJapanese, forKey: "customOptimization.japanese")
-          apply(draft.useJapanese ? .playJapaneseFullCustom : .playCustom, options)
+          apply(SavedCustomOptimization(japanese: draft.useJapanese, options: orderedOptions))
         }
         .keyboardShortcut(.defaultAction)
         .disabled(selected.isEmpty)
