@@ -420,7 +420,6 @@ struct ContentView: View {
         actions
         statusRow
         logPanel
-        footer
       }
       .padding(.horizontal, 28)
       .padding(.vertical, 20)
@@ -676,12 +675,6 @@ struct ContentView: View {
     }
   }
 
-  private var footer: some View {
-    Text("亦可雙擊「還原並啟動.command」／「繁中遊玩.command」。關閉本視窗即結束啟動器。")
-      .font(.system(size: 11))
-      .foregroundStyle(inkSoft.opacity(0.75))
-      .multilineTextAlignment(.center)
-  }
 }
 
 struct RestoreButtonStyle: ButtonStyle {
