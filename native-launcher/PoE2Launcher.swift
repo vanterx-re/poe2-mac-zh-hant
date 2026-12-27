@@ -12,11 +12,11 @@ struct PoE2LauncherApp: App {
   var body: some Scene {
     WindowGroup {
       ContentView()
-        .frame(minWidth: 480, idealWidth: 520, minHeight: 620, idealHeight: 700)
+        .frame(minWidth: 480, idealWidth: 520, minHeight: 680, idealHeight: 760)
     }
     .windowStyle(.titleBar)
     .windowResizability(.contentSize)
-    .defaultSize(width: 520, height: 700)
+    .defaultSize(width: 520, height: 760)
     .commands {
       CommandGroup(replacing: .newItem) {}
     }
@@ -38,12 +38,14 @@ enum LauncherAction: String {
   case restore
   case play
   case playOptimized
+  case playJapaneseFull
 
   var flag: String {
     switch self {
     case .restore: return "--restore"
     case .play: return "--play"
     case .playOptimized: return "--play --optimize-effects"
+    case .playJapaneseFull: return "--play --mode japanese-slot"
     }
   }
 
@@ -52,6 +54,7 @@ enum LauncherAction: String {
     case .restore: return ["--restore"]
     case .play: return ["--play"]
     case .playOptimized: return ["--play", "--optimize-effects"]
+    case .playJapaneseFull: return ["--play", "--mode", "japanese-slot"]
     }
   }
 
@@ -60,6 +63,7 @@ enum LauncherAction: String {
     case .restore: return "還原"
     case .play: return "中文化"
     case .playOptimized: return "中文化＋特效優化"
+    case .playJapaneseFull: return "蓋日文全中文版"
     }
   }
 }
@@ -463,6 +467,19 @@ struct ContentView: View {
       .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
       .disabled(model.isRunning)
       .help("套用繁中，並減少部分技能的裝飾性粒子特效；保留主要技能與範圍提示。")
+
+      Button {
+        model.run(.playJapaneseFull)
+      } label: {
+        Text("蓋日文全中文版")
+          .font(.system(size: 15, weight: .bold))
+          .tracking(1.2)
+          .frame(maxWidth: .infinity)
+          .padding(.vertical, 14)
+      }
+      .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
+      .disabled(model.isRunning)
+      .help("將日文版替換為繁體中文，物品名稱也會顯示中文。")
     }
   }
 

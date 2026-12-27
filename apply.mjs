@@ -615,7 +615,13 @@ function pointerSlice(index, offset) {
 
 function verifyFilterSafety(index, filterPreserved) {
   if (patchModes[patchMode].slot !== 'english') {
-    return { ok: true, notes: ['日文槽模式：英文名表完全未重導（篩選器／市集語系依 ja-JP）'] };
+    return {
+      ok: true,
+      notes: [
+        '日文槽模式：英文名表完全未重導（篩選器／市集語系依 ja-JP）',
+        '日文物品、類別、詞綴與傳奇名稱使用繁中',
+      ],
+    };
   }
   const notes = [];
   const required = [...preserveEnglishForFilters].map(name => `data/balance/${name}`);
@@ -867,6 +873,16 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
       }
     }
     payloads.clear();
+
+    if (patchModes[patchMode].slot === 'japanese') {
+      const paired = new Set(pairs.map(pair => pair.target));
+      for (const name of preserveEnglishForFilters) {
+        const target = `data/balance/japanese/${name}`;
+        if (!paired.has(target) || skipped.includes(target)) {
+          throw new Error(`無法將 ${target} 改為繁中，已停止套用蓋日文全中文版。`);
+        }
+      }
+    }
 
     const groups = new Map();
     for (const description of descriptions) {
@@ -1565,7 +1581,7 @@ function main(args) {
         throw new Error('找不到原始 GGPK 備份。請先執行「還原並啟動.command」，或使用官方啟動器修復遊戲檔。');
       }
       switchSnapshot(directory, active, build, current, receipt.localized, receipt.original);
-      if (!sameEffects) pendingSwitch = { directory, active, build, receipt };
+      if (!sameEffects || receiptMode !== patchMode) pendingSwitch = { directory, active, build, receipt };
       if (outdatedCharacterPatch && receiptMode === patchMode) {
         console.log('偵測到舊版繁中補丁，已先還原；將重新套用並保留英文職業資料，以避免怪物職業錯誤。');
         previousReceipt = receipt;
