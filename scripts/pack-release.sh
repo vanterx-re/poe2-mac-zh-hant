@@ -14,6 +14,7 @@ need=(
   apply.mjs
   lib/effects.mjs
   lib/custom-effects.mjs
+  lib/additional-effects.mjs
   lib/fonts.mjs
   runtime/node
   lib/ggpk-fileops

@@ -9,6 +9,7 @@ import { decompressUnsafe } from './lib/ooz-wasm/index.js';
 import { putTraditionalChineseInSegment } from './lib/csd.mjs';
 import { effectCategories, effectCategory, effectsVersion, reducePet } from './lib/effects.mjs';
 import { addChineseFonts, chineseFont, japaneseFontVersion, japaneseUISettings } from './lib/fonts.mjs';
+import { additionalOptionsFor } from './lib/additional-effects.mjs';
 import { collectCustomEffects, customEffectOptions, customEffectsVersion, isPlayerSkill,
   parseCustomEffects, transformCustomEffect } from './lib/custom-effects.mjs';
 
@@ -814,7 +815,7 @@ function monsterSharedEffects(index, candidates) {
       for (const match of text.matchAll(/metadata[/\\][^"'\r\n]*?\.(?:pet|ao|epk|ot|act|it|et|trl)(?![a-z0-9_])/g)) {
         const ref = match[0].replaceAll('\\', '/');
         if (wanted.has(ref)) shared.add(ref);
-        else if (referenceFile.test(ref) && !seen.has(ref)) {
+        if (referenceFile.test(ref) && !seen.has(ref)) {
           seen.add(ref);
           next.push(ref);
         }
@@ -1079,7 +1080,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
         if (start + size > index.paths.length) throw new Error('Invalid GGPK path table range');
         for (const name of parsePaths(index.paths.subarray(start, start + size))) {
           const path = name.toLowerCase();
-          if (/\.(?:pet|ao|env|mat|hlsl|ffx)$/.test(path)) allPaths.add(path);
+          if (/\.(?:pet|ao|env|mat|hlsl|ffx|trl)$/.test(path)) allPaths.add(path);
         }
       }
       const selected = new Set(customEffects);
@@ -1096,6 +1097,11 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
               /^metadata\/(?:particles|effects\/environment|effects\/weather_attachments|terrain)\//.test(path)) {
             protectedCandidates.push(path);
           }
+        }
+      }
+      for (const path of context.assets.keys()) {
+        if (additionalOptionsFor(path, context).some(option => selected.has(option) && option !== 'distortion')) {
+          protectedCandidates.push(path);
         }
       }
       context.shared = protectedCandidates.length

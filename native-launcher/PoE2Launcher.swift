@@ -84,6 +84,18 @@ struct CustomEffectOption: Identifiable {
     .init(id: "environment", title: "關閉環境微粒與天氣", detail: "移除飄浮灰塵、雨雪、火焰與餘燼等環境效果。"),
     .init(id: "darkness", title: "關閉地城暗角與暗霧（Darkness）", detail: "移除畫面邊緣的暗角，以及遮蔽地城視野的霧。"),
   ]
+
+  static let additional: [CustomEffectOption] = [
+    .init(id: "cosmetics", title: "減少外觀特效", detail: "精簡外觀道具、技能外觀與裝備上的粒子效果。"),
+    .init(id: "trails", title: "減少技能拖尾與裝飾模型", detail: "縮短技能拖尾，隱藏部分裝飾模型，保留主要技能形狀。"),
+    .init(id: "hits", title: "減少命中閃光與碎屑", detail: "減少擊中時的閃光、火花與碎屑，保留少量命中效果。"),
+    .init(id: "distortion", title: "關閉畫面扭曲與模糊", detail: "關閉畫面扭曲、景深模糊與放射狀模糊。"),
+    .init(id: "league", title: "減少裂隙、深淵等玩法的環境裝飾", detail: "減少裂隙、深淵等玩法的背景粒子，保留範圍與危險提示。"),
+    .init(id: "character", title: "減少角色增益與日常小效果", detail: "精簡增益、升級與水花效果，並關閉腳步粒子。"),
+  ]
+
+  static let all = scene + additional
+  static let allIDs = all.map(\.id) + ["basic", "skills"]
 }
 
 struct SavedCustomOptimization {
@@ -94,7 +106,7 @@ struct SavedCustomOptimization {
     let defaults = UserDefaults.standard
     guard let saved = defaults.string(forKey: "customOptimization.options") else { return nil }
     let values = Set(saved.split(separator: ",").map(String.init))
-    let options = (CustomEffectOption.scene.map(\.id) + ["basic", "skills"]).filter { values.contains($0) }
+    let options = (CustomEffectOption.allIDs).filter { values.contains($0) }
     guard !options.isEmpty, !(values.contains("basic") && values.contains("skills")) else { return nil }
     return SavedCustomOptimization(
       japanese: defaults.bool(forKey: "customOptimization.japanese"),
@@ -591,7 +603,7 @@ struct ContentView: View {
     let names = settings.options.map { id -> String in
       if id == "basic" { return "基本技能特效優化" }
       if id == "skills" { return "技能粒子只保留主要輪廓" }
-      return CustomEffectOption.scene.first(where: { $0.id == id })?.title ?? id
+      return CustomEffectOption.all.first(where: { $0.id == id })?.title ?? id
     }
     return "使用已儲存的設定啟動遊戲：" + names.joined(separator: "、")
   }
@@ -732,7 +744,7 @@ final class CustomOptimizationDraft: ObservableObject {
     let defaults = UserDefaults.standard
     let saved = defaults.string(forKey: "customOptimization.options")
       ?? "delirium,blood,bloom,environment,darkness,skills"
-    let valid = Set(CustomEffectOption.scene.map(\.id) + ["basic", "skills"])
+    let valid = Set(CustomEffectOption.allIDs)
     var values = Set(saved.split(separator: ",").map(String.init)).intersection(valid)
     if values.contains("basic") && values.contains("skills") { values.remove("basic") }
     selected = values
@@ -755,7 +767,30 @@ struct CustomOptimizationView: View {
   private let ink = Color(red: 0x14 / 255, green: 0x35 / 255, blue: 0x2f / 255)
 
   private var orderedOptions: [String] {
-    (CustomEffectOption.scene.map(\.id) + ["basic", "skills"]).filter { selected.contains($0) }
+    (CustomEffectOption.allIDs).filter { selected.contains($0) }
+  }
+
+  private func optionList(_ options: [CustomEffectOption]) -> some View {
+    VStack(alignment: .leading, spacing: 14) {
+      ForEach(options) { option in
+        Toggle(isOn: Binding(
+          get: { selected.contains(option.id) },
+          set: { enabled in
+            if enabled { selected.insert(option.id) }
+            else { selected.remove(option.id) }
+          }
+        )) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(option.title).font(.system(size: 14, weight: .semibold))
+              .fixedSize(horizontal: false, vertical: true)
+            Text(option.detail).font(.system(size: 12)).foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        }
+        .toggleStyle(.checkbox)
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .topLeading)
   }
 
   private var skillMode: Binding<String> {
@@ -787,10 +822,10 @@ struct CustomOptimizationView: View {
 
       HStack(spacing: 8) {
         Button("全部優化") {
-          selected = Set(CustomEffectOption.scene.map(\.id) + ["skills"])
+          selected = Set(CustomEffectOption.all.map(\.id) + ["skills"])
         }
         Button("只優化場景") {
-          selected = Set(CustomEffectOption.scene.map(\.id))
+          selected = Set((CustomEffectOption.scene + CustomEffectOption.additional.filter { ["distortion", "league"].contains($0.id) }).map(\.id))
         }
         Button("基本優化") {
           selected = ["basic"]
@@ -802,22 +837,9 @@ struct CustomOptimizationView: View {
 
       Divider()
 
-      VStack(alignment: .leading, spacing: 12) {
-        ForEach(CustomEffectOption.scene) { option in
-          Toggle(isOn: Binding(
-            get: { selected.contains(option.id) },
-            set: { enabled in
-              if enabled { selected.insert(option.id) }
-              else { selected.remove(option.id) }
-            }
-          )) {
-            VStack(alignment: .leading, spacing: 2) {
-              Text(option.title).font(.system(size: 14, weight: .semibold))
-              Text(option.detail).font(.system(size: 12)).foregroundStyle(.secondary)
-            }
-          }
-          .toggleStyle(.checkbox)
-        }
+      HStack(alignment: .top, spacing: 24) {
+        optionList(CustomEffectOption.scene)
+        optionList(CustomEffectOption.additional)
       }
 
       Divider()
@@ -861,7 +883,7 @@ struct CustomOptimizationView: View {
       }
     }
     .padding(24)
-    .frame(width: 500)
+    .frame(width: 760)
     .background(Color(red: 0xf4 / 255, green: 0xf7 / 255, blue: 0xf3 / 255))
     .preferredColorScheme(.light)
   }
