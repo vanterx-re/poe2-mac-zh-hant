@@ -492,13 +492,6 @@ struct ContentView: View {
         .tracking(3)
         .foregroundStyle(brassDeep)
 
-      Text("關閉遊戲與官方啟動器後，選擇一項操作。會執行與「還原並啟動」「繁中遊玩」相同的真實流程。")
-        .font(.system(size: 13))
-        .foregroundStyle(inkSoft)
-        .multilineTextAlignment(.center)
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(.top, 4)
-        .frame(maxWidth: 420)
     }
   }
 
