@@ -1,4 +1,4 @@
-PoE 2 一鍵繁中（篩選器安全版 1.0.8-english-slot-filter-safe）
+PoE 2 一鍵繁中（篩選器安全版 1.0.9-english-slot-filter-safe）
 
 預設模式：英文槽 UI 繁中 + 保留英文名表（baseitemtypes／itemclasses／mods／words）
 啟動語言：en-US（市集英文搜尋；NeverSink 英文篩選器）
