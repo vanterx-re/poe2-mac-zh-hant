@@ -12,11 +12,11 @@ struct PoE2LauncherApp: App {
   var body: some Scene {
     WindowGroup {
       ContentView()
-        .frame(minWidth: 480, idealWidth: 520, minHeight: 680, idealHeight: 760)
+        .frame(minWidth: 480, idealWidth: 520, minHeight: 800, idealHeight: 860)
     }
     .windowStyle(.titleBar)
     .windowResizability(.contentSize)
-    .defaultSize(width: 520, height: 760)
+    .defaultSize(width: 520, height: 860)
     .commands {
       CommandGroup(replacing: .newItem) {}
     }
@@ -39,14 +39,10 @@ enum LauncherAction: String {
   case play
   case playOptimized
   case playJapaneseFull
+  case playJapaneseFullOptimized
 
   var flag: String {
-    switch self {
-    case .restore: return "--restore"
-    case .play: return "--play"
-    case .playOptimized: return "--play --optimize-effects"
-    case .playJapaneseFull: return "--play --mode japanese-slot"
-    }
+    arguments.joined(separator: " ")
   }
 
   var arguments: [String] {
@@ -55,15 +51,17 @@ enum LauncherAction: String {
     case .play: return ["--play"]
     case .playOptimized: return ["--play", "--optimize-effects"]
     case .playJapaneseFull: return ["--play", "--mode", "japanese-slot"]
+    case .playJapaneseFullOptimized: return ["--play", "--mode", "japanese-slot", "--optimize-effects"]
     }
   }
 
   var label: String {
     switch self {
-    case .restore: return "還原"
-    case .play: return "中文化"
-    case .playOptimized: return "中文化＋特效優化"
-    case .playJapaneseFull: return "蓋日文全中文版"
+    case .restore: return "還原原版（更新遊戲用）"
+    case .play: return "蓋英文中文化（市集英文）"
+    case .playOptimized: return "蓋英文中文化＋特效優化（市集英文）"
+    case .playJapaneseFull: return "蓋日文全中文化（市集日文）"
+    case .playJapaneseFullOptimized: return "蓋日文全中文化＋特效優化（市集日文）"
     }
   }
 }
@@ -427,17 +425,21 @@ struct ContentView: View {
     }
   }
 
+  private func actionLabel(_ action: LauncherAction) -> some View {
+    Text(action.label)
+      .font(.system(size: 15, weight: .bold))
+      .lineLimit(1)
+      .minimumScaleFactor(0.8)
+      .frame(maxWidth: .infinity)
+      .padding(.vertical, 14)
+  }
+
   private var actions: some View {
     VStack(spacing: 12) {
-    HStack(spacing: 12) {
       Button {
         model.run(.restore)
       } label: {
-        Text("還原")
-          .font(.system(size: 15, weight: .bold))
-          .tracking(1.2)
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 14)
+        actionLabel(.restore)
       }
       .buttonStyle(RestoreButtonStyle(ink: ink, disabled: model.isRunning))
       .disabled(model.isRunning)
@@ -445,24 +447,15 @@ struct ContentView: View {
       Button {
         model.run(.play)
       } label: {
-        Text("中文化")
-          .font(.system(size: 15, weight: .bold))
-          .tracking(1.2)
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 14)
+        actionLabel(.play)
       }
       .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
       .disabled(model.isRunning)
-    }
 
       Button {
         model.run(.playOptimized)
       } label: {
-        Text("中文化＋特效優化")
-          .font(.system(size: 15, weight: .bold))
-          .tracking(1.2)
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 14)
+        actionLabel(.playOptimized)
       }
       .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
       .disabled(model.isRunning)
@@ -471,15 +464,20 @@ struct ContentView: View {
       Button {
         model.run(.playJapaneseFull)
       } label: {
-        Text("蓋日文全中文版")
-          .font(.system(size: 15, weight: .bold))
-          .tracking(1.2)
-          .frame(maxWidth: .infinity)
-          .padding(.vertical, 14)
+        actionLabel(.playJapaneseFull)
       }
       .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
       .disabled(model.isRunning)
       .help("將日文版替換為繁體中文，物品名稱也會顯示中文。")
+
+      Button {
+        model.run(.playJapaneseFullOptimized)
+      } label: {
+        actionLabel(.playJapaneseFullOptimized)
+      }
+      .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
+      .disabled(model.isRunning)
+      .help("將日文版替換為繁體中文，物品名稱也會顯示中文，並減少部分技能的裝飾性粒子特效。")
     }
   }
 
