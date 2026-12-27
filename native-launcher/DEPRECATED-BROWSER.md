@@ -10,4 +10,4 @@
 ./native-launcher/build.sh
 ```
 
-需要 Xcode Command Line Tools（`swiftc`）。既有 `繁中遊玩.command` / `還原並啟動.command` 行為不變。
+需要 Xcode Command Line Tools（`swiftc`）。套用中文化與還原遊戲皆可在原生啟動器中操作。

@@ -23,9 +23,6 @@ fi
 # 從網路解壓後偶發失去 +x；先補執行權限再檢查。
 /bin/chmod u+x -- \
   "$script_dir/啟動器.command" \
-  "$script_dir/繁中遊玩.command" \
-  "$script_dir/還原並啟動.command" \
-  "$script_dir/更新工具.command" \
   "$app_path/Contents/MacOS/PoE2Launcher" \
   "$node_path" \
   "$helper_path" 2>/dev/null || true
@@ -43,9 +40,6 @@ print -r -- "$script_dir" >|"$support_dir/tool-root.txt"
 # 免得它們各自再被 macOS 擋一次／觸發 App Translocation。只處理下列明確路徑；失敗一律略過。
 for quarantined_file in \
   "$script_dir/啟動器.command" \
-  "$script_dir/繁中遊玩.command" \
-  "$script_dir/還原並啟動.command" \
-  "$script_dir/更新工具.command" \
   "$node_path" \
   "$helper_path" \
   "$app_path"; do

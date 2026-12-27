@@ -14,4 +14,3 @@ Alternate: --mode japanese-slot (ja-JP; market may show Japanese)
 Fork: https://github.com/vanterx-re/poe2-mac-zh-hant
 Based on upstream poe2-mac-zh-hant @ 9073520 + local filter-safe work.
 Native launcher updates only from this fork's Releases.
-Legacy command-line updater disabled by default (do not pull upstream Releases over this tree).

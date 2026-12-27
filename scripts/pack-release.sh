@@ -19,8 +19,6 @@ need=(
   lib/fonts.mjs
   runtime/node
   lib/ggpk-fileops
-  繁中遊玩.command
-  還原並啟動.command
   啟動器.command
   'PoE2一鍵繁中啟動器.app/Contents/MacOS/PoE2Launcher'
 )
@@ -59,10 +57,7 @@ done
 # Ensure executable bits for distribution.
 cd "$stage/$folder_name"
 /bin/chmod u+x -- \
-  繁中遊玩.command \
-  還原並啟動.command \
   啟動器.command \
-  更新工具.command \
   native-launcher/build.sh \
   scripts/pack-release.sh \
   runtime/node \

@@ -327,7 +327,7 @@ enum UpdateInstaller {
     }
 
     let executables = [
-      "啟動器.command", "繁中遊玩.command", "還原並啟動.command", "更新工具.command",
+      "啟動器.command",
       "runtime/node", "lib/ggpk-fileops", "\(appName)/Contents/MacOS/PoE2Launcher",
     ]
     for relative in executables {
@@ -360,6 +360,40 @@ enum UpdateInstaller {
       let wantsDirectory = index < parts.count - 1 || directory
       guard kind == (wantsDirectory ? S_IFDIR : S_IFREG) else {
         throw UpdateError("無法覆蓋 \(relative)：目標是符號連結或不同類型的檔案。")
+      }
+    }
+  }
+
+  // Previous launchers only replace files during an update, so clean up
+  // their known command scripts when the new launcher starts.
+  static func removeLegacyCommands(at root: URL) {
+    let legacy: [String: Set<String>] = [
+      "更新工具.command": [
+        "fb014c80a8fc874ad685d7371e115d6d5f6989c90be3f86fce2965bb121e10f2",
+        "3cd16339f2cdcc76167bc7419f7569a921d15303ad7686b285359bf59f206aa1",
+      ],
+      "繁中遊玩.command": [
+        "1255afa6572c3f58bffa4d41bb0e75b3805d181ee2ca7725330335be5cbb2c48",
+        "0aff6e5b51fed645c44ce5147264183b6c386423868ad5002d3108a3cfff28e6",
+        "cfcf8c512886ab4c10728d8cc3f07049b361ec889a311b58becef65c5b4e12ed",
+      ],
+      "還原並啟動.command": [
+        "7bf055cb79dcbda8919c84208081a76f730b08890d2af227cb6a26c2f0f34fe5",
+        "f5b01d39a3628fb5931228240710a0da303c9f280a30349c7bb106aaa3e4ebef",
+        "936428623304d25d04eee314c4912eebb7ded20ef957a68889121e53e9554471",
+      ],
+    ]
+    guard type(of: root.appendingPathComponent("apply.mjs")) == S_IFREG,
+          type(of: root.appendingPathComponent("啟動器.command")) == S_IFREG else { return }
+    for (name, hashes) in legacy {
+      let url = root.appendingPathComponent(name)
+      guard type(of: url) == S_IFREG,
+            let attributes = try? fm.attributesOfItem(atPath: url.path),
+            let size = attributes[.size] as? NSNumber, size.intValue <= 64 * 1024,
+            let data = try? Data(contentsOf: url) else { continue }
+      let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+      if hashes.contains(hash) {
+        try? fm.removeItem(at: url)
       }
     }
   }
@@ -604,6 +638,9 @@ final class LauncherUpdater: ObservableObject {
     register(model)
     guard !started else { return }
     started = true
+    if let root = model.rootForUpdate() {
+      UpdateInstaller.removeLegacyCommands(at: root)
+    }
     Task { await check(model, manual: false) }
   }
 

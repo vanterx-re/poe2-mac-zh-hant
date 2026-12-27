@@ -1641,8 +1641,8 @@ function main(args) {
   for (let position = 0; position < args.length; position++) {
     const argument = args[position];
     if (argument === '--help' || argument === '-h') {
-      console.log('PoE 2 一鍵繁中（篩選器安全）\n官方更新完成並關閉遊戲後，執行「繁中遊玩.command」。\n' +
-        '要換回套用前的版本，執行「還原並啟動.command」。\n' +
+      console.log('PoE 2 一鍵繁中（篩選器安全）\n官方更新完成並關閉遊戲後，開啟啟動器並選擇中文化模式。\n' +
+        '要換回套用前的版本，在啟動器選擇「還原原版（更新遊戲用）」。\n' +
         '--check  只檢查 GGPK 語系套用狀態\n--no-launch  切換後停在終端機\n' +
         '--optimize-effects  套用繁中並減少指定技能的裝飾性粒子特效\n' +
         `--custom-effects LIST  套用繁中與自選特效優化，以逗號分隔：${Object.entries(customEffectOptions).map(([key, label]) => `${key}=${label}`).join('、')}\n` +
@@ -1752,7 +1752,7 @@ function main(args) {
     if (found?.localized) {
       const { receipt } = found;
       if (!revisionAt(join(directory, receipt.original.name))) {
-        throw new Error('找不到原始 GGPK 備份。請先執行「還原並啟動.command」，或使用官方啟動器修復遊戲檔。');
+        throw new Error('找不到原始 GGPK 備份。請先在啟動器選擇「還原原版（更新遊戲用）」，或使用官方啟動器修復遊戲檔。');
       }
       switchSnapshot(directory, active, build, current, receipt.localized, receipt.original);
       if (!sameEffects || receiptMode !== patchMode || outdatedJapaneseFonts) pendingSwitch = { directory, active, build, receipt };

@@ -281,9 +281,6 @@ final class LauncherModel: ObservableObject {
   func clearQuarantine(at root: URL) {
     let names = [
       "啟動器.command",
-      "繁中遊玩.command",
-      "還原並啟動.command",
-      "更新工具.command",
       "runtime/node",
       "lib/ggpk-fileops",
       "PoE2一鍵繁中啟動器.app",
