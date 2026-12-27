@@ -1,29 +1,16 @@
-PoE 2 一鍵繁中（篩選器安全版 1.0.11-english-slot-filter-safe）
-
-預設模式：英文槽 UI 繁中 + 保留英文名表（baseitemtypes／itemclasses／mods／words）
-啟動語言：en-US（市集英文搜尋；NeverSink 英文篩選器）
+PoE 2 一鍵繁中＋特效優化
 
 【重要】請先關閉 Path of Exile 2 與官方啟動器。
 
-若目前已是日文槽繁中（1.0.4-filter-safe-ja）或其他舊覆蓋：
+若目前已是日文繁中（1.0.4-filter-safe-ja）或其他舊覆蓋：
 請先關閉遊戲／官方啟動器，開啟「啟動器.command」，選擇「還原原版（更新遊戲用）」。關閉遊戲後，再開啟啟動器選擇中文化模式。
 （本版對不同 patchMode 也會自動還原再重套。）
 
 一般使用：
-1. 雙擊「啟動器.command」，選擇「蓋英文中文化（市集英文）」→ 套用後以 en-US 啟動。
-2. 進遊戲後確認 NeverSink／FilterBlade 線上篩選器；必要時在選項重新整理。
-3. 預期：選單／任務／說明偏繁中；物品基底名偏英文；篩選器與市集英文名正常。
+雙擊「啟動器.command」，選擇需要的中文化版本
 
 還原：
 開啟「啟動器.command」，選擇「還原原版（更新遊戲用）」。
-
-檢查（不修改）：
-在工具資料夾終端機執行：
-  runtime/node apply.mjs --check --no-launch
-應看到四張名表「維持英文」，且檢核含 Divine Orb／Hellion's 等。
-
-進階改日文槽（市集可能日文）：
-  runtime/node apply.mjs --mode japanese-slot --play --no-launch
 
 更新：
 啟動器開啟時會自動檢查新版本，也可按右上角的「更新」。
