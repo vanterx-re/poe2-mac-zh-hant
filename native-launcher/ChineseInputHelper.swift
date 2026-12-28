@@ -56,6 +56,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   private var previousApp: NSRunningApplication?
   private var pending = false
   private var operation = 0
+  private var selectRetainedText = false
 
   private let defaultMessage = "Enter：貼到目前欄位　⌘ Command + Enter：開啟聊天並貼上　Esc：取消\n貼上後不會自動送出聊天訊息。遊戲游標已在聊天欄時，請使用原本的「貼到遊戲」。"
 
@@ -309,8 +310,12 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     p.makeKeyAndOrderFront(nil)
     p.makeFirstResponder(field)
     if let editor = field.currentEditor() {
-      editor.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
+      let length = (field.stringValue as NSString).length
+      editor.selectedRange = selectRetainedText
+        ? NSRange(location: 0, length: length)
+        : NSRange(location: length, length: 0)
     }
+    selectRetainedText = false
     DispatchQueue.main.async { [weak self] in
       guard let self, let p = self.panel, p.isVisible else { return }
       if !p.isKeyWindow {
@@ -404,10 +409,19 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   @objc private func openChatAction() { submit(openChat: true) }
 
   @objc private func copyAction() {
+    _ = copyCurrentInput()
+  }
+
+  // Shared by Copy, Enter, Paste to Game, and Open Chat and Paste.
+  private func copyCurrentInput() -> String? {
     let text = currentText()
-    guard !text.isEmpty else { return }
-    copyPermanently(text)
+    guard !text.isEmpty else { return nil }
+    guard copyPermanently(text) else {
+      message.stringValue = "無法將文字複製到剪貼簿，請再試一次。"
+      return nil
+    }
     message.stringValue = "已複製。回到遊戲的輸入欄位後即可貼上。"
+    return text
   }
 
   private func activate(_ app: NSRunningApplication?) {
@@ -441,25 +455,19 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   private func submit(openChat: Bool = false) {
     guard !pending else { return }
     if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() { return }
-    let text = currentText()
-    guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+    guard !currentText().trimmingCharacters(in: .whitespaces).isEmpty,
+          let text = copyCurrentInput() else { return }
 
     guard let game = targetGame ?? runningGame(), !game.isTerminated else {
-      copyPermanently(text)
       message.stringValue = "找不到執行中的遊戲，文字已複製到剪貼簿。"
       return
     }
     guard canPasteIntoGame() else {
-      copyPermanently(text)
       permissionButton.isHidden = false
       message.stringValue = "尚未取得控制 Path of Exile 2 的權限，文字已複製。你可以關閉此視窗，回遊戲手動貼上，或授權後再按 Enter。"
       return
     }
 
-    guard copyPermanently(text) else {
-      message.stringValue = "無法將文字複製到剪貼簿，請再試一次。"
-      return
-    }
     pending = true
     operation += 1
     let current = operation
@@ -491,7 +499,6 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
             NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier,
             canPasteIntoGame() else {
         self.pending = false
-        self.copyPermanently(text)
         self.showFailure("無法切回遊戲或尚未取得權限，文字已複製到剪貼簿。")
         return
       }
@@ -508,7 +515,6 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier,
               canPasteIntoGame() else {
           self.pending = false
-          self.copyPermanently(text)
           self.showFailure("無法開啟遊戲聊天欄，文字已複製到剪貼簿。")
           return
         }
@@ -516,10 +522,12 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
 
       let sent = await self.sendPaste(to: game)
       guard self.operation == current else { return }
+      // Keep the input available because sending the shortcut does not confirm
+      // that the game inserted the text.
+      self.field.stringValue = text
       if sent {
-        self.field.stringValue = ""
+        self.selectRetainedText = true
       } else {
-        self.copyPermanently(text)
         self.showFailure("遊戲目前不在前景，文字已複製到剪貼簿。")
       }
       self.pending = false
