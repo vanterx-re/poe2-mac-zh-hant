@@ -95,6 +95,9 @@ check("real rare boots", boots?.stats.count == 6 && boots?.base?.en == "Dragonsc
 check("rune does not hide movement speed", boots?.stats.first?.value == 30)
 check("typed name is not game text", dictionary.parse("神聖石")?.fromGame == false)
 
+let flask = dictionary.parse("物品種類: 魔力藥劑\n稀有度: 傳奇\n拉維安加之泉\n巨大魔力藥劑\n--------\n品質: +11% (augmented)\n--------\n{ 傳奇詞綴 }\n減少75(80-70)%恢復量\n--------\n“先祖保佑！我的酒杯，滿溢了。”\n")
+check("real unique flask", flask?.unique?.en == "Lavianga's Spirits" && flask?.base?.en == "Gargantuan Mana Flask" && flask?.fromGame == true)
+
 if CommandLine.arguments.contains("--live") {
   let client = PriceClient()
   let leagues = try await client.leagues()
