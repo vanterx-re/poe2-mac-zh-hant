@@ -9,13 +9,23 @@ private final class ChineseInputPanel: NSPanel {
 }
 
 @MainActor
+private func canPasteIntoGame() -> Bool {
+  if #available(macOS 27.3, *) {
+    let key = kAXTrustedCheckOptionTargetBundleIdentifier as String
+    let options = [key: "com.GGG.PathOfExile2"] as CFDictionary
+    return AXIsProcessTrustedWithOptions(options)
+  }
+  return AXIsProcessTrusted()
+}
+
+@MainActor
 final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate, NSWindowDelegate {
   static let shared = ChineseInputHelper()
   static let hotKeyLabel = "⌃ Control + ⌥ Option + Z"
 
   @Published private(set) var enabled = false
   @Published private(set) var errorMessage: String?
-  @Published private(set) var accessibilityTrusted = AXIsProcessTrusted()
+  @Published private(set) var accessibilityTrusted = canPasteIntoGame()
   private var permissionTimer: Timer?
   @Published var useControlPaste = UserDefaults.standard.bool(forKey: "chineseInput.useControlPaste") {
     didSet { UserDefaults.standard.set(useControlPaste, forKey: "chineseInput.useControlPaste") }
@@ -41,7 +51,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   private let defaultMessage = "Enter：貼到遊戲　Esc：取消。貼上後不會自動送出聊天訊息。"
 
   func refreshAccessibility() {
-    let current = AXIsProcessTrusted()
+    let current = canPasteIntoGame()
     if accessibilityTrusted != current { accessibilityTrusted = current }
   }
 
@@ -266,11 +276,11 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     let front = NSWorkspace.shared.frontmostApplication
     previousApp = front
     targetGame = isGame(front) ? front : runningGame()
-    permissionButton.isHidden = AXIsProcessTrusted()
+    permissionButton.isHidden = canPasteIntoGame()
     if targetGame == nil {
       message.stringValue = "尚未偵測到遊戲。你可以先輸入中文，再按「複製」。"
-    } else if !AXIsProcessTrusted() {
-      message.stringValue = "自動貼上需要「輔助使用」權限。未授權時，可複製文字後回遊戲手動貼上。"
+    } else if !canPasteIntoGame() {
+      message.stringValue = "自動貼上需要允許啟動器控制 Path of Exile 2。未授權時，可複製文字後回遊戲手動貼上。"
     } else {
       message.stringValue = defaultMessage
     }
@@ -325,13 +335,18 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   }
 
   func presentPermissionGuide() {
-    guard !AXIsProcessTrusted() else { return }
+    guard !canPasteIntoGame() else { return }
     NSApp.activate(ignoringOtherApps: true)
     let alert = NSAlert()
     alert.alertStyle = .informational
-    alert.messageText = "自動貼上需要「輔助使用」權限"
-    alert.informativeText = "請開啟系統設定，在「隱私權與安全性 → 輔助使用」中允許「PoE2一鍵繁中啟動器」。\n\n如果列表中沒有這個啟動器，請按「＋」新增，或將啟動器從 Finder 拖曳到列表中。授權後若仍未生效，請重新開啟啟動器。"
-    alert.addButton(withTitle: "開啟輔助使用設定")
+    if #available(macOS 27.3, *) {
+      alert.messageText = "自動貼上需要控制 Path of Exile 2 的權限"
+      alert.informativeText = "請開啟系統設定，在「隱私權與安全性 → 覆蓋系統與App防護」中允許「PoE2一鍵繁中啟動器」。\n\n選擇「選擇App」，只加入 Path of Exile 2，並將該遊戲設為「總是」。\n\n如果列表中沒有這個啟動器，請按「＋」新增，或將啟動器從 Finder 拖曳到列表中。"
+    } else {
+      alert.messageText = "自動貼上需要「輔助使用」權限"
+      alert.informativeText = "請開啟系統設定，在「隱私權與安全性 → 輔助使用」中允許「PoE2一鍵繁中啟動器」。\n\n如果列表中沒有這個啟動器，請按「＋」新增，或將啟動器從 Finder 拖曳到列表中。授權後若仍未生效，請重新開啟啟動器。"
+    }
+    alert.addButton(withTitle: "開啟系統設定")
     alert.addButton(withTitle: "在 Finder 顯示啟動器")
     alert.addButton(withTitle: "稍後")
     alert.window.appearance = NSAppearance(named: .aqua)
@@ -347,13 +362,16 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   }
 
   func openAccessibilitySettings() {
-    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
-    _ = AXIsProcessTrustedWithOptions(options)
+    var options: [String: Any] = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+    if #available(macOS 27.3, *) {
+      options[kAXTrustedCheckOptionTargetBundleIdentifier as String] = "com.GGG.PathOfExile2"
+    }
+    _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
     if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
        NSWorkspace.shared.open(url) {
       return
     }
-    errorMessage = "請手動開啟「系統設定 → 隱私權與安全性 → 輔助使用」，並加入 PoE2一鍵繁中啟動器。"
+    errorMessage = "請手動開啟「系統設定 → 隱私權與安全性」，並加入 PoE2一鍵繁中啟動器。"
   }
 
   func revealLauncher() {
@@ -447,10 +465,10 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       message.stringValue = "找不到執行中的遊戲，文字已複製到剪貼簿。"
       return
     }
-    guard AXIsProcessTrusted() else {
+    guard canPasteIntoGame() else {
       copyPermanently(text)
       permissionButton.isHidden = false
-      message.stringValue = "尚未取得「輔助使用」權限，文字已複製。你可以關閉此視窗，回遊戲手動貼上，或授權後再按 Enter。"
+      message.stringValue = "尚未取得控制 Path of Exile 2 的權限，文字已複製。你可以關閉此視窗，回遊戲手動貼上，或授權後再按 Enter。"
       return
     }
 
@@ -483,7 +501,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       guard self.operation == current else { return }
       guard ready, !game.isTerminated,
             NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier,
-            AXIsProcessTrusted() else {
+            canPasteIntoGame() else {
         self.pending = false
         self.copyPermanently(text)
         self.showFailure("無法切回遊戲或尚未取得權限，文字已複製到剪貼簿。")
@@ -515,7 +533,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   private func showFailure(_ text: String) {
     guard let panel else { return }
     message.stringValue = text
-    permissionButton.isHidden = AXIsProcessTrusted()
+    permissionButton.isHidden = canPasteIntoGame()
     panel.makeKeyAndOrderFront(nil)
     panel.makeFirstResponder(field)
   }
@@ -540,11 +558,21 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier else {
       return false
     }
-    modDown.post(tap: .cghidEventTap)
-    down.post(tap: .cghidEventTap)
+    // App-specific permissions deliver keyboard events directly to the approved game.
+    let direct = !CGPreflightPostEventAccess()
+    let pid = game.processIdentifier
+    func send(_ event: CGEvent) {
+      if direct {
+        event.postToPid(pid)
+      } else {
+        event.post(tap: .cghidEventTap)
+      }
+    }
+    send(modDown)
+    send(down)
     try? await Task.sleep(nanoseconds: 60_000_000)
-    up.post(tap: .cghidEventTap)
-    modUp.post(tap: .cghidEventTap)
+    send(up)
+    send(modUp)
     return true
   }
 
@@ -567,7 +595,7 @@ struct ChineseInputControls: View {
           set: { value in
             helper.rememberMainWindow()
             helper.setEnabled(value)
-            if value && helper.enabled && !AXIsProcessTrusted() {
+            if value && helper.enabled && !canPasteIntoGame() {
               DispatchQueue.main.async {
                 helper.presentPermissionGuide()
                 helper.refreshAccessibility()
@@ -602,7 +630,7 @@ struct ChineseInputControls: View {
         }
         if !helper.accessibilityTrusted {
           HStack(spacing: 8) {
-            Text("自動貼上需要輔助使用權限")
+            Text("自動貼上需要控制遊戲的權限")
               .font(.system(size: 12))
               .foregroundStyle(.secondary)
             Spacer()
