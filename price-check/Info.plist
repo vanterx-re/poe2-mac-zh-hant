@@ -9,7 +9,7 @@
 	<key>CFBundleExecutable</key>
 	<string>PoE2PriceCheck</string>
 	<key>CFBundleIdentifier</key>
-	<string>local.poe2.zh-hant.pricecheck</string>
+	<string>local.poe2.zh-hant.launcher.pricecheck</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>

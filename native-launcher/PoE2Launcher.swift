@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     NSApp.activate(ignoringOtherApps: true)
     MainActor.assumeIsolated {
       ChineseInputHelper.shared.start()
+      PriceCheckHelper.shared.start()
     }
   }
 
@@ -535,6 +536,9 @@ struct ContentView: View {
         actions
         if ChineseInputHelper.isAvailable {
           ChineseInputControls()
+        }
+        if PriceCheckHelper.shared.isAvailable {
+          PriceCheckControls()
         }
         statusRow
         logPanel

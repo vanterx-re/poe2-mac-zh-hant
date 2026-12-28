@@ -4,6 +4,7 @@ import Carbon
 import SwiftUI
 
 private let gameBundleID = "com.GGG.PathOfExile2"
+private let launcherBundleID = "local.poe2.zh-hant.launcher"
 
 private func isGame(_ app: NSRunningApplication?) -> Bool {
   guard let app, !app.isTerminated else { return false }
@@ -361,19 +362,39 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let center = NSWorkspace.shared.notificationCenter
     center.addObserver(self, selector: #selector(frontAppChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
     frontAppChanged()
+    if CommandLine.arguments.contains("--from-launcher") {
+      center.addObserver(self, selector: #selector(appTerminated), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
+    }
 
     Task {
       await loadLeague()
       if let index = CommandLine.arguments.firstIndex(of: "--demo"), CommandLine.arguments.count > index + 2 {
         await demo(input: CommandLine.arguments[index + 1], output: CommandLine.arguments[index + 2])
       } else {
+        if CommandLine.arguments.contains("--guide"), !canSendKeys() { showPermissionGuide() }
         try? await model.client.loadPrices()
-        if !UserDefaults.standard.bool(forKey: "welcomed") {
-          UserDefaults.standard.set(true, forKey: "welcomed")
-          if !canSendKeys() { showPermissionGuide() }
-        }
       }
     }
+  }
+
+  /// Quits once both the launcher and the game are closed. The delay covers the launcher
+  /// restarting after an update and the game still starting up.
+  @objc private func appTerminated() {
+    Task {
+      try? await Task.sleep(nanoseconds: 30_000_000_000)
+      let inUse = NSWorkspace.shared.runningApplications.contains {
+        isGame($0) || $0.bundleIdentifier == launcherBundleID
+      }
+      if !inUse { NSApp.terminate(nil) }
+    }
+  }
+
+  @objc private func turnOff() {
+    // Also clears the launcher's checkbox, in case the launcher is not running.
+    let domain = launcherBundleID as CFString
+    CFPreferencesSetAppValue("priceCheck.enabled" as CFString, kCFBooleanFalse, domain)
+    CFPreferencesAppSynchronize(domain)
+    NSApp.terminate(nil)
   }
 
   // MARK: Leagues
@@ -437,8 +458,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     menu.addItem(keys)
     if !canSendKeys() { menu.addItem(item("設定權限…", #selector(showPermissionGuide))) }
     menu.addItem(.separator())
-    let quit = NSMenuItem(title: "結束 PoE2 查價", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-    menu.addItem(quit)
+    menu.addItem(item("關閉查價", #selector(turnOff)))
   }
 
   private func item(_ title: String, _ action: Selector) -> NSMenuItem {

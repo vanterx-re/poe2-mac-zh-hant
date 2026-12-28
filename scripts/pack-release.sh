@@ -22,6 +22,7 @@ need=(
   啟動器.command
   檢查遊戲檔案.command
   'PoE2一鍵繁中啟動器.app/Contents/MacOS/PoE2Launcher'
+  'PoE2一鍵繁中啟動器.app/Contents/Helpers/PoE2 查價.app/Contents/MacOS/PoE2PriceCheck'
 )
 
 print -- "Packing release from $tool_root"
