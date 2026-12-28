@@ -341,6 +341,8 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   private var clipboardTimer: Timer?
   private var clipboardCount = 0
   private var lastTick = Date()
+  private var copyKeyDown = false
+  private var pendingCopy: (pressed: Date, control: Bool)?
   private var activity: NSObjectProtocol?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -428,7 +430,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   func menuNeedsUpdate(_ menu: NSMenu) {
     menu.removeAllItems()
-    let hint = NSMenuItem(title: "遊戲中指著物品按 ⌘ Command + C", action: nil, keyEquivalent: "")
+    let hint = NSMenuItem(title: "遊戲中指著物品按 ⌃ Control + C", action: nil, keyEquivalent: "")
     hint.isEnabled = false
     menu.addItem(hint)
     menu.addItem(item("搜尋物品價格…", #selector(openSearch)))
@@ -495,12 +497,13 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   // MARK: Price check
 
-  /// Shows the price when the player copies an item with the game's own ⌘C.
+  /// Shows the price when the player copies an item with the game's own ⌃C.
   /// This needs no permission.
   private func watchClipboard(_ inGame: Bool) {
     if !inGame {
       clipboardTimer?.invalidate()
       clipboardTimer = nil
+      pendingCopy = nil
       if let activity { ProcessInfo.processInfo.endActivity(activity) }
       activity = nil
     } else if clipboardTimer == nil {
@@ -509,10 +512,10 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
         options: .userInitiatedAllowingIdleSystemSleep, reason: "Watching for copied items")
       clipboardCount = NSPasteboard.general.changeCount
       lastTick = Date()
-      let timer = Timer(timeInterval: 0.06, repeats: true) { [weak self] _ in
+      let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
         MainActor.assumeIsolated { self?.checkClipboard() }
       }
-      timer.tolerance = 0.02
+      timer.tolerance = 0.01
       RunLoop.main.add(timer, forMode: .common)
       clipboardTimer = timer
     }
@@ -524,6 +527,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     if gap > 0.5 { PriceLog.write("clipboard check was \(Int(gap * 1000)) ms late") }
     let pasteboard = NSPasteboard.general
     let count = pasteboard.changeCount
+    checkCopyKey(copied: count != clipboardCount)
     // The new text can arrive a moment after the count changes, so try again on the next tick.
     guard count != clipboardCount, let text = pasteboard.string(forType: .string) else { return }
     clipboardCount = count
@@ -531,6 +535,25 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     log(text, item)
     guard let item else { return }
     Task { await display(item, at: NSEvent.mouseLocation, started: Date()) }
+  }
+
+  /// Says so when the copy shortcut was pressed but the game copied nothing.
+  private func checkCopyKey(copied: Bool) {
+    if copied { pendingCopy = nil }
+    let flags = CGEventSource.flagsState(.combinedSessionState)
+    let control = flags.contains(.maskControl)
+    let down = CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_ANSI_C))
+      && (control || flags.contains(.maskCommand))
+    if down, !copyKeyDown, !copied, !panel.isKeyWindow { pendingCopy = (Date(), control) }
+    copyKeyDown = down
+    guard let pending = pendingCopy, -pending.pressed.timeIntervalSinceNow > 0.7 else { return }
+    pendingCopy = nil
+    PriceLog.write("\(pending.control ? "Control" : "Command")+C pressed, game copied nothing")
+    model.reset()
+    model.status = pending.control
+      ? "遊戲沒有複製到物品。請確認滑鼠停在物品上，再按一次 ⌃ Control + C。"
+      : "遊戲沒有複製到物品。請改按 ⌃ Control + C（不是 ⌘ Command）。"
+    present(at: NSEvent.mouseLocation)
   }
 
   private func display(_ item: ParsedItem, at mouse: NSPoint, started: Date) async {
