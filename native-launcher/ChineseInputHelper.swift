@@ -504,16 +504,12 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       }
 
       if openChat {
+        // Send paste immediately after releasing Enter. The game processes
+        // these keyboard events in order, and permission was checked above.
         let opened = await self.sendChatEnter(to: game)
         guard self.operation == current else { return }
-        if opened {
-          // Paste shortly after opening chat, while its input still accepts text.
-          try? await Task.sleep(nanoseconds: 80_000_000)
-          guard self.operation == current else { return }
-        }
         guard opened, !game.isTerminated,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier,
-              canPasteIntoGame() else {
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier else {
           self.pending = false
           self.showFailure("無法開啟遊戲聊天欄，文字已複製到剪貼簿。")
           return
@@ -565,7 +561,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       }
     }
     send(down)
-    try? await Task.sleep(nanoseconds: 60_000_000)
+    try? await Task.sleep(nanoseconds: 16_000_000)
     send(up)
     return true
   }
