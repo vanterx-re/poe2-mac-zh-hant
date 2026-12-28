@@ -98,6 +98,14 @@ check("typed name is not game text", dictionary.parse("神聖石")?.fromGame == 
 let flask = dictionary.parse("物品種類: 魔力藥劑\n稀有度: 傳奇\n拉維安加之泉\n巨大魔力藥劑\n--------\n品質: +11% (augmented)\n--------\n{ 傳奇詞綴 }\n減少75(80-70)%恢復量\n--------\n“先祖保佑！我的酒杯，滿溢了。”\n")
 check("real unique flask", flask?.unique?.en == "Lavianga's Spirits" && flask?.base?.en == "Gargantuan Mana Flask" && flask?.fromGame == true)
 
+let notice = "你無法使用這項裝備，它的數值將被忽略\n--------\n"
+let bow = dictionary.parse("物品種類: 弓\n稀有度: 傳奇\n\(notice)希望之火\n部落弓\n--------\n物理傷害: 37 到 55\n--------\n需求: 等級 50, 89 敏捷\n--------\n物品等級: 81\n")
+check("real unique the character cannot equip", bow?.unique?.en == "The Flame of Hope" && bow?.base != nil && bow?.itemClass == "Bows")
+let unusableRare = dictionary.parse("物品種類: 鞋子\n稀有度: 稀有\n\(notice)蒼穹 足跡\n龍鱗長靴\n--------\n需求: 等級 75, 101 敏捷\n--------\n增加30%移動速度\n")
+check("rare the character cannot equip", unusableRare?.title == "蒼穹 足跡" && unusableRare?.stats.count == 1)
+let unusableEnglish = dictionary.parse("Item Class: Helmets\nRarity: Unique\nYou cannot use this item. Its stats will be ignored\n--------\nGoldrim\nFelt Cap\n--------\n")
+check("English unusable notice", unusableEnglish?.unique?.en == "Goldrim")
+
 if CommandLine.arguments.contains("--live") {
   let client = PriceClient()
   let leagues = try await client.leagues()
@@ -113,6 +121,10 @@ if CommandLine.arguments.contains("--live") {
   let hunter = await client.quote(unique: "Headhunter", base: "Heavy Belt", corrupted: false)
   check("Headhunter reference price", (hunter?.divine ?? 0) > 0)
   print("Headhunter", hunter as Any)
+  let flame = await client.quote(unique: "The Flame of Hope", base: bow?.base?.en, corrupted: false)
+  print("The Flame of Hope", bow?.base?.en ?? "-", flame as Any)
+  let flameLive = try await client.trade(TradeQuery.named("The Flame of Hope", base: bow?.base?.en))
+  print("listings", flameLive.total, flameLive.listings.prefix(5).map { "\($0.amount) \($0.currency)" })
   let live = try await client.trade(TradeQuery.named("Goldrim", base: "Felt Cap"))
   check("Goldrim listings", !live.listings.isEmpty)
   if let similar = rare.flatMap({ TradeQuery.similar($0) }) {

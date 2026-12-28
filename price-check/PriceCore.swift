@@ -119,9 +119,16 @@ final class ItemDictionary {
 
   func parse(_ raw: String) -> ParsedItem? {
     let text = raw.replacingOccurrences(of: "\r", with: "")
-    let sections = text.components(separatedBy: "\n").split { $0.hasPrefix("-----") }
+    var sections = text.components(separatedBy: "\n").split { $0.hasPrefix("-----") }
       .map { $0.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
       .filter { !$0.isEmpty }
+    // For gear the character cannot equip, the game puts a notice and a separator before the name.
+    if sections.count > 1, let notice = sections[0].last,
+       notice.range(of: "無法使用這|cannot use this item|使用できません|使用することができません",
+                    options: [.regularExpression, .caseInsensitive]) != nil {
+      sections[0] = sections[0].dropLast() + sections[1]
+      sections.remove(at: 1)
+    }
     guard let header = sections.first, header.count <= 8 else { return nil }
 
     var item = ParsedItem()
