@@ -27,13 +27,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
     NSApp.activate(ignoringOtherApps: true)
+    MainActor.assumeIsolated {
+      ChineseInputHelper.shared.start()
+    }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-    true
+    MainActor.assumeIsolated {
+      !ChineseInputHelper.shared.enabled
+    }
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    if !flag {
+      return MainActor.assumeIsolated {
+        !ChineseInputHelper.shared.reopenLauncher()
+      }
+    }
+    return true
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    MainActor.assumeIsolated {
+      ChineseInputHelper.shared.shutdown()
+    }
     if let directory = LauncherUpdater.downloadDirectory {
       try? FileManager.default.removeItem(at: directory)
     }
@@ -476,6 +493,7 @@ struct ContentView: View {
       VStack(spacing: 12) {
         brand
         actions
+        ChineseInputControls()
         statusRow
         logPanel
       }
@@ -489,6 +507,9 @@ struct ContentView: View {
     }
     .onAppear {
       updater.checkOnStartup(model)
+      DispatchQueue.main.async {
+        ChineseInputHelper.shared.rememberMainWindow()
+      }
     }
     .sheet(isPresented: $model.showingCustom) {
       CustomOptimizationView(save: { settings in

@@ -1,0 +1,546 @@
+import AppKit
+import ApplicationServices
+import Carbon
+import SwiftUI
+
+private final class ChineseInputPanel: NSPanel {
+  override var canBecomeKey: Bool { true }
+  override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate, NSWindowDelegate {
+  static let shared = ChineseInputHelper()
+  static let hotKeyLabel = "⌃ Control + ⌥ Option + Z"
+
+  @Published private(set) var enabled = false
+  @Published private(set) var errorMessage: String?
+  @Published var useControlPaste = UserDefaults.standard.bool(forKey: "chineseInput.useControlPaste") {
+    didSet { UserDefaults.standard.set(useControlPaste, forKey: "chineseInput.useControlPaste") }
+  }
+
+  private var hotKey: EventHotKeyRef?
+  private var handler: EventHandlerRef?
+  private var statusItem: NSStatusItem?
+  private var mainWindow: NSWindow?
+
+  private var panel: ChineseInputPanel?
+  private let field = NSTextField()
+  private let message = NSTextField(wrappingLabelWithString: "")
+  private let permissionButton = NSButton(title: "授權自動貼上", target: nil, action: nil)
+  private var targetGame: NSRunningApplication?
+  private var previousApp: NSRunningApplication?
+  private var pending = false
+  private var operation = 0
+
+  private var savedClipboard: [NSPasteboardItem]?
+  private var clipboardChangeCount: Int?
+
+  private let defaultMessage = "Enter：貼到遊戲　Esc：取消。貼上後不會自動送出聊天訊息。"
+
+  func start() {
+    if UserDefaults.standard.bool(forKey: "chineseInput.enabled") {
+      setEnabled(true)
+    }
+  }
+
+  func setEnabled(_ value: Bool) {
+    errorMessage = nil
+    if value {
+      guard registerHotKey() else {
+        enabled = false
+        UserDefaults.standard.set(false, forKey: "chineseInput.enabled")
+        errorMessage = "無法註冊快捷鍵 \(Self.hotKeyLabel)，可能已被其他程式使用。"
+        return
+      }
+      enabled = true
+      installStatusItem()
+    } else {
+      unregisterHotKey()
+      if panel?.isVisible == true { panel?.orderOut(nil) }
+      operation += 1
+      pending = false
+      restoreClipboard()
+      enabled = false
+      if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
+      statusItem = nil
+    }
+    UserDefaults.standard.set(enabled, forKey: "chineseInput.enabled")
+  }
+
+  func rememberMainWindow() {
+    if let window = NSApp.windows.first(where: { $0.isVisible && !($0 is NSPanel) && $0.canBecomeMain }) {
+      mainWindow = window
+    }
+  }
+
+  private func registerHotKey() -> Bool {
+    if hotKey != nil { return true }
+    if handler == nil {
+      var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+      let result = InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated {
+            ChineseInputHelper.shared.handleHotKey()
+          }
+        }
+        return noErr
+      }, 1, &type, nil, &handler)
+      guard result == noErr else { return false }
+    }
+    let id = EventHotKeyID(signature: OSType(0x504F4532), id: 1)
+    let result = RegisterEventHotKey(
+      UInt32(kVK_ANSI_Z), UInt32(controlKey | optionKey), id,
+      GetApplicationEventTarget(), 0, &hotKey)
+    if result != noErr {
+      hotKey = nil
+      return false
+    }
+    return true
+  }
+
+  private func unregisterHotKey() {
+    if let hotKey { UnregisterEventHotKey(hotKey) }
+    hotKey = nil
+  }
+
+  private func installStatusItem() {
+    guard statusItem == nil else { return }
+    let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    item.button?.title = "中"
+    item.button?.toolTip = "PoE 2 中文輸入輔助（\(Self.hotKeyLabel)）"
+    let menu = NSMenu()
+    let input = NSMenuItem(title: "開啟中文輸入框", action: #selector(openFromMenu), keyEquivalent: "")
+    input.target = self
+    menu.addItem(input)
+    let launcher = NSMenuItem(title: "顯示啟動器", action: #selector(showLauncher), keyEquivalent: "")
+    launcher.target = self
+    menu.addItem(launcher)
+    menu.addItem(.separator())
+    let quit = NSMenuItem(title: "結束啟動器", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    quit.target = NSApp
+    menu.addItem(quit)
+    item.menu = menu
+    statusItem = item
+  }
+
+  @objc private func openFromMenu() {
+    show()
+  }
+
+  @objc func showLauncher() {
+    NSApp.activate(ignoringOtherApps: true)
+    if let mainWindow {
+      mainWindow.makeKeyAndOrderFront(nil)
+    } else if let window = NSApp.windows.first(where: { !($0 is NSPanel) && $0.canBecomeMain }) {
+      window.makeKeyAndOrderFront(nil)
+    }
+  }
+
+  func reopenLauncher() -> Bool {
+    if let mainWindow {
+      NSApp.activate(ignoringOtherApps: true)
+      mainWindow.makeKeyAndOrderFront(nil)
+      return true
+    }
+    return false
+  }
+
+  private func isGame(_ app: NSRunningApplication?) -> Bool {
+    guard let app, !app.isTerminated else { return false }
+    return app.bundleIdentifier == "com.GGG.PathOfExile2"
+      || app.executableURL?.lastPathComponent == "Path of Exile 2"
+  }
+
+  private func runningGame() -> NSRunningApplication? {
+    NSWorkspace.shared.runningApplications.first(where: { isGame($0) })
+  }
+
+  private func handleHotKey() {
+    guard enabled, !pending else { return }
+    if panel?.isVisible == true {
+      panel?.makeKeyAndOrderFront(nil)
+      panel?.makeFirstResponder(field)
+      return
+    }
+    let front = NSWorkspace.shared.frontmostApplication
+    let own = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+    guard isGame(front) || own else { return }
+    show()
+  }
+
+  private func buildPanel() -> ChineseInputPanel {
+    if let panel { return panel }
+    let p = ChineseInputPanel(
+      contentRect: NSRect(x: 0, y: 0, width: 480, height: 190),
+      styleMask: [.titled, .closable, .nonactivatingPanel],
+      backing: .buffered, defer: false)
+    p.title = "PoE 2 中文輸入"
+    p.appearance = NSAppearance(named: .aqua)
+    p.isReleasedWhenClosed = false
+    p.isFloatingPanel = true
+    p.level = .statusBar
+    p.hidesOnDeactivate = false
+    p.becomesKeyOnlyIfNeeded = false
+    p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+    p.delegate = self
+
+    field.placeholderString = "在這裡輸入中文"
+    field.font = .systemFont(ofSize: 18)
+    field.delegate = self
+    field.lineBreakMode = .byClipping
+    field.cell?.isScrollable = true
+    field.cell?.wraps = false
+    field.usesSingleLineMode = true
+
+    message.font = .systemFont(ofSize: 12)
+    message.textColor = .secondaryLabelColor
+    message.maximumNumberOfLines = 3
+
+    permissionButton.target = self
+    permissionButton.action = #selector(requestPermission)
+    permissionButton.bezelStyle = .rounded
+
+    let cancelButton = NSButton(title: "取消", target: self, action: #selector(cancelAction))
+    cancelButton.bezelStyle = .rounded
+    let copyButton = NSButton(title: "複製", target: self, action: #selector(copyAction))
+    copyButton.bezelStyle = .rounded
+    let submitButton = NSButton(title: "貼到遊戲", target: self, action: #selector(submitAction))
+    submitButton.bezelStyle = .rounded
+
+    let spacer = NSView()
+    spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+    let buttons = NSStackView(views: [permissionButton, spacer, cancelButton, copyButton, submitButton])
+    buttons.orientation = .horizontal
+    buttons.spacing = 8
+
+    let stack = NSStackView(views: [field, message, buttons])
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.spacing = 12
+    stack.translatesAutoresizingMaskIntoConstraints = false
+
+    let content = NSView()
+    content.addSubview(stack)
+    p.contentView = content
+    NSLayoutConstraint.activate([
+      stack.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 18),
+      stack.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -18),
+      stack.topAnchor.constraint(equalTo: content.topAnchor, constant: 18),
+      stack.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -16),
+      field.widthAnchor.constraint(equalTo: stack.widthAnchor),
+      message.widthAnchor.constraint(equalTo: stack.widthAnchor),
+      message.heightAnchor.constraint(equalToConstant: 48),
+      buttons.widthAnchor.constraint(equalTo: stack.widthAnchor),
+    ])
+    panel = p
+    return p
+  }
+
+  func show() {
+    guard !pending else { return }
+    rememberMainWindow()
+    let p = buildPanel()
+    if p.isVisible {
+      p.makeKeyAndOrderFront(nil)
+      p.makeFirstResponder(field)
+      return
+    }
+
+    let front = NSWorkspace.shared.frontmostApplication
+    previousApp = front
+    targetGame = isGame(front) ? front : runningGame()
+    permissionButton.isHidden = AXIsProcessTrusted()
+    if targetGame == nil {
+      message.stringValue = "尚未偵測到遊戲。你可以先輸入中文，再按「複製」。"
+    } else if !AXIsProcessTrusted() {
+      message.stringValue = "自動貼上需要「輔助使用」權限。未授權時，可複製文字後回遊戲手動貼上。"
+    } else {
+      message.stringValue = defaultMessage
+    }
+
+    let mouse = NSEvent.mouseLocation
+    let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) ?? NSScreen.main
+    if let screen {
+      let area = screen.visibleFrame
+      p.setFrameOrigin(NSPoint(
+        x: area.midX - p.frame.width / 2,
+        y: area.midY - p.frame.height / 2 + area.height * 0.12))
+    }
+
+    p.makeKeyAndOrderFront(nil)
+    p.makeFirstResponder(field)
+    if let editor = field.currentEditor() {
+      editor.selectedRange = NSRange(location: (field.stringValue as NSString).length, length: 0)
+    }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, let p = self.panel, p.isVisible else { return }
+      if !p.isKeyWindow {
+        NSApp.activate(ignoringOtherApps: true)
+        p.makeKeyAndOrderFront(nil)
+        p.makeFirstResponder(self.field)
+      }
+    }
+  }
+
+  func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+    if selector == #selector(NSResponder.insertNewline(_:)) {
+      if textView.hasMarkedText() { return false }
+      if NSApp.currentEvent?.type == .keyDown && NSApp.currentEvent?.isARepeat == true { return true }
+      submit()
+      return true
+    }
+    if selector == #selector(NSResponder.cancelOperation(_:)) {
+      if textView.hasMarkedText() { return false }
+      cancel()
+      return true
+    }
+    return false
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    cancel()
+    return false
+  }
+
+  private func currentText() -> String {
+    let raw = field.currentEditor()?.string ?? field.stringValue
+    return raw.components(separatedBy: .controlCharacters).joined(separator: " ")
+  }
+
+  @objc private func requestPermission() {
+    let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(options)
+    message.stringValue = "請在「系統設定 → 隱私權與安全性 → 輔助使用」允許 PoE2一鍵繁中啟動器，然後回到這裡按 Enter。"
+  }
+
+  @objc private func cancelAction() { cancel() }
+  @objc private func submitAction() { submit() }
+
+  @objc private func copyAction() {
+    let text = currentText()
+    guard !text.isEmpty else { return }
+    copyPermanently(text)
+    message.stringValue = "已複製。回到遊戲的輸入欄位後即可貼上。"
+  }
+
+  private func activate(_ app: NSRunningApplication?) {
+    guard let app, !app.isTerminated else { return }
+    if #available(macOS 14.0, *), NSApp.isActive {
+      NSApp.yieldActivation(to: app)
+      _ = app.activate(from: NSRunningApplication.current, options: [])
+    } else {
+      _ = app.activate(options: [])
+    }
+  }
+
+  private func cancel() {
+    if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() {
+      editor.unmarkText()
+    }
+    field.stringValue = ""
+    panel?.orderOut(nil)
+    activate(targetGame ?? previousApp)
+  }
+
+  private func copyPermanently(_ text: String) {
+    savedClipboard = nil
+    clipboardChangeCount = nil
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+  }
+
+  private func prepareClipboard(_ text: String) {
+    restoreClipboard()
+    let pb = NSPasteboard.general
+    savedClipboard = (pb.pasteboardItems ?? []).map { item in
+      let copy = NSPasteboardItem()
+      for type in item.types {
+        if let data = item.data(forType: type) {
+          copy.setData(data, forType: type)
+        }
+      }
+      return copy
+    }
+    pb.clearContents()
+    let item = NSPasteboardItem()
+    item.setString(text, forType: .string)
+    item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+    pb.writeObjects([item])
+    clipboardChangeCount = pb.changeCount
+  }
+
+  func restoreClipboard() {
+    guard let saved = savedClipboard, let count = clipboardChangeCount else { return }
+    savedClipboard = nil
+    clipboardChangeCount = nil
+    let pb = NSPasteboard.general
+    guard pb.changeCount == count else { return }
+    pb.clearContents()
+    if !saved.isEmpty { pb.writeObjects(saved) }
+  }
+
+  private func submit() {
+    guard !pending else { return }
+    if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() { return }
+    let text = currentText()
+    guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+
+    guard let game = targetGame ?? runningGame(), !game.isTerminated else {
+      copyPermanently(text)
+      message.stringValue = "找不到執行中的遊戲，文字已複製到剪貼簿。"
+      return
+    }
+    guard AXIsProcessTrusted() else {
+      copyPermanently(text)
+      permissionButton.isHidden = false
+      message.stringValue = "尚未取得「輔助使用」權限，文字已複製。你可以關閉此視窗，回遊戲手動貼上，或授權後再按 Enter。"
+      return
+    }
+
+    pending = true
+    operation += 1
+    let current = operation
+    panel?.orderOut(nil)
+    activate(game)
+
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      var ready = false
+      for _ in 0..<40 {
+        guard self.operation == current else { return }
+        if game.isTerminated { break }
+        let front = NSWorkspace.shared.frontmostApplication
+        let flags = CGEventSource.flagsState(.combinedSessionState)
+        let modifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+        let enterDown = CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_Return))
+          || CGEventSource.keyState(.combinedSessionState, key: CGKeyCode(kVK_ANSI_KeypadEnter))
+        if front?.processIdentifier == game.processIdentifier && flags.intersection(modifiers).isEmpty && !enterDown {
+          ready = true
+          break
+        }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+      }
+
+      // Give the game time to regain focus after the panel closes.
+      try? await Task.sleep(nanoseconds: 350_000_000)
+      guard self.operation == current else { return }
+      guard ready, !game.isTerminated,
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier,
+            AXIsProcessTrusted() else {
+        self.pending = false
+        self.copyPermanently(text)
+        self.showFailure("無法切回遊戲或尚未取得權限，文字已複製到剪貼簿。")
+        return
+      }
+
+      self.prepareClipboard(text)
+      let sent = await self.sendPaste(to: game)
+      guard self.operation == current else {
+        self.restoreClipboard()
+        return
+      }
+      if sent {
+        self.field.stringValue = ""
+      } else {
+        self.copyPermanently(text)
+        self.showFailure("遊戲目前不在前景，文字已複製到剪貼簿。")
+      }
+      self.pending = false
+
+      let count = self.clipboardChangeCount
+      try? await Task.sleep(nanoseconds: 1_500_000_000)
+      if let count, self.clipboardChangeCount == count {
+        self.restoreClipboard()
+      }
+    }
+  }
+
+  private func showFailure(_ text: String) {
+    guard let panel else { return }
+    message.stringValue = text
+    permissionButton.isHidden = AXIsProcessTrusted()
+    panel.makeKeyAndOrderFront(nil)
+    panel.makeFirstResponder(field)
+  }
+
+  private func sendPaste(to game: NSRunningApplication) async -> Bool {
+    let control = useControlPaste
+    let modifierKey = CGKeyCode(control ? kVK_Control : kVK_Command)
+    let flag: CGEventFlags = control ? .maskControl : .maskCommand
+    let source = CGEventSource(stateID: .privateState)
+
+    guard let modDown = CGEvent(keyboardEventSource: source, virtualKey: modifierKey, keyDown: true),
+          let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false),
+          let modUp = CGEvent(keyboardEventSource: source, virtualKey: modifierKey, keyDown: false) else {
+      return false
+    }
+    modDown.flags = flag
+    down.flags = flag
+    up.flags = flag
+    modUp.flags = []
+
+    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier else {
+      return false
+    }
+    modDown.post(tap: .cghidEventTap)
+    down.post(tap: .cghidEventTap)
+    try? await Task.sleep(nanoseconds: 60_000_000)
+    up.post(tap: .cghidEventTap)
+    modUp.post(tap: .cghidEventTap)
+    return true
+  }
+
+  func shutdown() {
+    unregisterHotKey()
+    restoreClipboard()
+  }
+}
+
+struct ChineseInputControls: View {
+  @ObservedObject private var helper = ChineseInputHelper.shared
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      HStack(spacing: 10) {
+        Toggle("中文輸入輔助（試用）", isOn: Binding(
+          get: { helper.enabled },
+          set: { value in
+            helper.rememberMainWindow()
+            helper.setEnabled(value)
+          }))
+          .toggleStyle(.checkbox)
+          .font(.system(size: 13, weight: .semibold))
+        Spacer()
+        if helper.enabled {
+          Button("開啟輸入框") { helper.show() }
+            .controlSize(.small)
+        }
+      }
+      if helper.enabled {
+        HStack(spacing: 8) {
+          Text("遊戲中按 \(ChineseInputHelper.hotKeyLabel)")
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+          Spacer()
+          Picker("貼上方式", selection: $helper.useControlPaste) {
+            Text("⌘ Command + V").tag(false)
+            Text("⌃ Control + V").tag(true)
+          }
+          .labelsHidden()
+          .controlSize(.small)
+          .fixedSize()
+          .help("選擇遊戲使用的貼上快捷鍵")
+        }
+      }
+      if let error = helper.errorMessage {
+        Text(error).font(.system(size: 11)).foregroundStyle(.red)
+      }
+    }
+    .padding(.horizontal, 12)
+    .padding(.vertical, 8)
+    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.55)))
+  }
+}
