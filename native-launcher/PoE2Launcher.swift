@@ -63,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 enum LauncherAction: String {
   case restore
+  case diagnose
   case play
   case playOptimized
   case playJapaneseFull
@@ -77,6 +78,7 @@ enum LauncherAction: String {
   var arguments: [String] {
     switch self {
     case .restore: return ["--restore"]
+    case .diagnose: return ["--launcher"]
     case .play: return ["--play"]
     case .playOptimized: return ["--play", "--optimize-effects"]
     case .playJapaneseFull: return ["--play", "--mode", "japanese-slot"]
@@ -89,6 +91,7 @@ enum LauncherAction: String {
   var label: String {
     switch self {
     case .restore: return "還原原版（更新遊戲用）"
+    case .diagnose: return "檢查遊戲檔案"
     case .play: return "蓋英文中文化（市集英文）"
     case .playOptimized: return "蓋英文中文化＋特效優化（市集英文）"
     case .playJapaneseFull: return "蓋日文全中文化（市集日文）"
@@ -298,6 +301,7 @@ final class LauncherModel: ObservableObject {
   func clearQuarantine(at root: URL) {
     let names = [
       "啟動器.command",
+      "檢查遊戲檔案.command",
       "runtime/node",
       "lib/ggpk-fileops",
       "PoE2一鍵繁中啟動器.app",
@@ -324,11 +328,32 @@ final class LauncherModel: ObservableObject {
     task.waitUntilExit()
   }
 
-  func run(_ action: LauncherAction, customOptions: [String] = []) {
+  func diagnoseOtherDirectory() {
+    guard !isRunning, !LauncherUpdater.shared.isUpdating else { return }
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.message = "請選擇含有 Content.ggpk 的遊戲資料夾"
+    panel.prompt = "檢查"
+    panel.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+    if panel.runModal() == .OK, let url = panel.url {
+      run(.diagnose, diagnosticDirectory: url.path)
+    }
+  }
+
+  func copyLog() {
+    let text = lines.map(\.text).joined(separator: "\n")
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+  }
+
+  func run(_ action: LauncherAction, customOptions: [String] = [], diagnosticDirectory: String? = nil) {
     guard !isRunning, !LauncherUpdater.shared.isUpdating else { return }
     let isCustom = action == .playCustom || action == .playJapaneseFullCustom
     if isCustom && customOptions.isEmpty { return }
     let arguments = action.arguments + (isCustom ? ["--custom-effects", customOptions.joined(separator: ",")] : [])
+      + (action == .diagnose ? diagnosticDirectory.map { [$0] } ?? [] : [])
 
     var root = toolRoot
     if root == nil {
@@ -353,7 +378,7 @@ final class LauncherModel: ObservableObject {
     rememberToolRoot(root)
 
     let nodeURL = root.appendingPathComponent("runtime/node")
-    let applyURL = root.appendingPathComponent("apply.mjs")
+    let applyURL = root.appendingPathComponent(action == .diagnose ? "檢查遊戲檔案.command" : "apply.mjs")
     let helperURL = root.appendingPathComponent("lib/ggpk-fileops")
     ensureExecutable(nodeURL)
     ensureExecutable(helperURL)
@@ -363,7 +388,7 @@ final class LauncherModel: ObservableObject {
           FileManager.default.fileExists(atPath: applyURL.path) else {
       lines = [
         LogLine(
-          text: "缺少 runtime/node 或 apply.mjs。GitHub「Source code」ZIP 不含執行檔；請改下載 Releases 的完整 PoE2-Mac-ZhHant.zip。",
+          text: "缺少 runtime/node 或 \(applyURL.lastPathComponent)。GitHub「Source code」ZIP 不含執行檔；請改下載 Releases 的完整 PoE2-Mac-ZhHant.zip。",
           isError: true
         ),
       ]
@@ -381,13 +406,24 @@ final class LauncherModel: ObservableObject {
     lines = []
     isRunning = true
     status = .running(action.label)
-    append("—— 開始：\(action.label)（apply.mjs \(arguments.joined(separator: " "))）——", isError: false)
+    if action == .diagnose {
+      append("—— 開始：\(action.label) ——", isError: false)
+    } else {
+      append("—— 開始：\(action.label)（apply.mjs \(arguments.joined(separator: " "))）——", isError: false)
+    }
 
     let process = Process()
-    process.executableURL = nodeURL
+    if action == .diagnose {
+      process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    } else {
+      process.executableURL = nodeURL
+    }
     process.arguments = [applyURL.path] + arguments
     process.currentDirectoryURL = root
     var env = ProcessInfo.processInfo.environment
+    if action == .diagnose {
+      env["POE2_DIAGNOSTIC_TOOL_ROOT"] = root.path
+    }
     if env["LANG"] == nil || env["LANG"]?.isEmpty == true {
       env["LANG"] = "zh_TW.UTF-8"
     }
@@ -459,6 +495,9 @@ final class LauncherModel: ObservableObject {
     if exitCode == 0 {
       append("—— 完成：\(action.label) ——", isError: false)
       status = .ok("完成：\(action.label)")
+    } else if action == .diagnose && exitCode == 2 {
+      append("—— 檢查完成：發現有問題的檔案 ——", isError: true)
+      status = .err("檢查完成：發現有問題的檔案")
     } else {
       append("—— 結束（代碼 \(exitCode)）：\(action.label) ——", isError: true)
       status = .err("失敗：\(action.label)（代碼 \(exitCode)）")
@@ -466,7 +505,8 @@ final class LauncherModel: ObservableObject {
   }
 
   private func append(_ text: String, isError: Bool) {
-    lines.append(LogLine(text: text, isError: isError))
+    let diagnosticError = text.hasPrefix("[有問題]") || text.hasPrefix("有問題的檔案：") || text.hasPrefix("檢查失敗：")
+    lines.append(LogLine(text: text, isError: isError || diagnosticError))
     if lines.count > maxLines {
       lines.removeFirst(lines.count - maxLines)
     }
@@ -744,16 +784,32 @@ struct ContentView: View {
 
   private var logPanel: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack {
+      HStack(spacing: 14) {
         Text("執行日誌")
           .font(.system(size: 11, weight: .semibold))
           .tracking(1.5)
           .foregroundStyle(inkSoft)
         Spacer()
-        Text("僅連線檢查更新")
-          .font(.system(size: 11))
-          .foregroundStyle(inkSoft.opacity(0.8))
+        Button("檢查遊戲檔案") {
+          model.run(.diagnose)
+        }
+        .help("唯讀檢查目前的遊戲檔與備份，列出有問題的檔案")
+        .disabled(model.isRunning || updater.isUpdating)
+
+        Button("檢查其他資料夾…") {
+          model.diagnoseOtherDirectory()
+        }
+        .help("選擇外接硬碟等其他位置的遊戲資料夾進行檢查")
+        .disabled(model.isRunning || updater.isUpdating)
+
+        Button("複製日誌") {
+          model.copyLog()
+        }
+        .disabled(model.lines.isEmpty)
       }
+      .font(.system(size: 11))
+      .buttonStyle(.plain)
+      .foregroundStyle(ink)
 
       ScrollViewReader { proxy in
         ScrollView {

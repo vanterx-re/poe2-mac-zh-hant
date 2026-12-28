@@ -328,6 +328,7 @@ enum UpdateInstaller {
 
     let executables = [
       "啟動器.command",
+      "檢查遊戲檔案.command",
       "runtime/node", "lib/ggpk-fileops", "\(appName)/Contents/MacOS/PoE2Launcher",
     ]
     for relative in executables {

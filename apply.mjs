@@ -93,7 +93,14 @@ function withArchive(path, inspect) {
     }
     pack = handle;
     packLength = Number(revision.size);
-    return inspect(revision);
+    try {
+      return inspect(revision);
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith('Invalid GGPK directory digest for ')) {
+        error.message += `\n有問題的檔案：${path}`;
+      }
+      throw error;
+    }
   } finally {
     closeSync(handle);
     pack = undefined;
