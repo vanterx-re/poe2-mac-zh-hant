@@ -15,6 +15,8 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
 
   @Published private(set) var enabled = false
   @Published private(set) var errorMessage: String?
+  @Published private(set) var accessibilityTrusted = AXIsProcessTrusted()
+  private var permissionTimer: Timer?
   @Published var useControlPaste = UserDefaults.standard.bool(forKey: "chineseInput.useControlPaste") {
     didSet { UserDefaults.standard.set(useControlPaste, forKey: "chineseInput.useControlPaste") }
   }
@@ -38,6 +40,11 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
 
   private let defaultMessage = "Enter：貼到遊戲　Esc：取消。貼上後不會自動送出聊天訊息。"
 
+  func refreshAccessibility() {
+    let current = AXIsProcessTrusted()
+    if accessibilityTrusted != current { accessibilityTrusted = current }
+  }
+
   func start() {
     if UserDefaults.standard.bool(forKey: "chineseInput.enabled") {
       setEnabled(true)
@@ -55,6 +62,13 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       }
       enabled = true
       installStatusItem()
+      refreshAccessibility()
+      permissionTimer?.invalidate()
+      permissionTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
+        MainActor.assumeIsolated {
+          ChineseInputHelper.shared.refreshAccessibility()
+        }
+      }
     } else {
       unregisterHotKey()
       if panel?.isVisible == true { panel?.orderOut(nil) }
@@ -62,6 +76,8 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       pending = false
       restoreClipboard()
       enabled = false
+      permissionTimer?.invalidate()
+      permissionTimer = nil
       if let statusItem { NSStatusBar.system.removeStatusItem(statusItem) }
       statusItem = nil
     }
@@ -308,10 +324,49 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     return raw.components(separatedBy: .controlCharacters).joined(separator: " ")
   }
 
-  @objc private func requestPermission() {
+  func presentPermissionGuide() {
+    guard !AXIsProcessTrusted() else { return }
+    NSApp.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.alertStyle = .informational
+    alert.messageText = "自動貼上需要「輔助使用」權限"
+    alert.informativeText = "請開啟系統設定，在「隱私權與安全性 → 輔助使用」中允許「PoE2一鍵繁中啟動器」。\n\n如果列表中沒有這個啟動器，請按「＋」新增，或將啟動器從 Finder 拖曳到列表中。授權後若仍未生效，請重新開啟啟動器。"
+    alert.addButton(withTitle: "開啟輔助使用設定")
+    alert.addButton(withTitle: "在 Finder 顯示啟動器")
+    alert.addButton(withTitle: "稍後")
+    alert.window.appearance = NSAppearance(named: .aqua)
+    switch alert.runModal() {
+    case .alertFirstButtonReturn:
+      openAccessibilitySettings()
+    case .alertSecondButtonReturn:
+      revealLauncher()
+      openAccessibilitySettings()
+    default:
+      break
+    }
+  }
+
+  func openAccessibilitySettings() {
     let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
     _ = AXIsProcessTrustedWithOptions(options)
-    message.stringValue = "請在「系統設定 → 隱私權與安全性 → 輔助使用」允許 PoE2一鍵繁中啟動器，然後回到這裡按 Enter。"
+    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"),
+       NSWorkspace.shared.open(url) {
+      return
+    }
+    errorMessage = "請手動開啟「系統設定 → 隱私權與安全性 → 輔助使用」，並加入 PoE2一鍵繁中啟動器。"
+  }
+
+  func revealLauncher() {
+    NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+  }
+
+  @objc private func requestPermission() {
+    if let editor = field.currentEditor() {
+      field.stringValue = editor.string
+    }
+    // Hide the floating panel so it does not cover System Settings.
+    panel?.orderOut(nil)
+    presentPermissionGuide()
   }
 
   @objc private func cancelAction() { cancel() }
@@ -502,17 +557,28 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
 struct ChineseInputControls: View {
   @ObservedObject private var helper = ChineseInputHelper.shared
 
+  private let ink = Color(red: 0x14 / 255, green: 0x35 / 255, blue: 0x2f / 255)
+
   var body: some View {
-    VStack(alignment: .leading, spacing: 5) {
+    VStack(alignment: .leading, spacing: 6) {
       HStack(spacing: 10) {
-        Toggle("中文輸入輔助（試用）", isOn: Binding(
+        Toggle(isOn: Binding(
           get: { helper.enabled },
           set: { value in
             helper.rememberMainWindow()
             helper.setEnabled(value)
-          }))
-          .toggleStyle(.checkbox)
-          .font(.system(size: 13, weight: .semibold))
+            if value && helper.enabled && !AXIsProcessTrusted() {
+              DispatchQueue.main.async {
+                helper.presentPermissionGuide()
+                helper.refreshAccessibility()
+              }
+            }
+          })) {
+          Text("中文輸入輔助（試用）")
+            .font(.system(size: 14, weight: .semibold))
+            .foregroundStyle(ink)
+        }
+        .toggleStyle(.checkbox)
         Spacer()
         if helper.enabled {
           Button("開啟輸入框") { helper.show() }
@@ -522,7 +588,7 @@ struct ChineseInputControls: View {
       if helper.enabled {
         HStack(spacing: 8) {
           Text("遊戲中按 \(ChineseInputHelper.hotKeyLabel)")
-            .font(.system(size: 11))
+            .font(.system(size: 12))
             .foregroundStyle(.secondary)
           Spacer()
           Picker("貼上方式", selection: $helper.useControlPaste) {
@@ -534,13 +600,34 @@ struct ChineseInputControls: View {
           .fixedSize()
           .help("選擇遊戲使用的貼上快捷鍵")
         }
+        if !helper.accessibilityTrusted {
+          HStack(spacing: 8) {
+            Text("自動貼上需要輔助使用權限")
+              .font(.system(size: 12))
+              .foregroundStyle(.secondary)
+            Spacer()
+            Button("設定權限…") {
+              helper.presentPermissionGuide()
+              helper.refreshAccessibility()
+            }
+            .controlSize(.small)
+          }
+        }
       }
       if let error = helper.errorMessage {
-        Text(error).font(.system(size: 11)).foregroundStyle(.red)
+        Text(error)
+          .font(.system(size: 12))
+          .foregroundStyle(Color(red: 0x8a / 255, green: 0x4a / 255, blue: 0x3a / 255))
       }
     }
+    .foregroundStyle(ink)
     .padding(.horizontal, 12)
     .padding(.vertical, 8)
-    .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.55)))
+    .background(RoundedRectangle(cornerRadius: 10).fill(Color(red: 0xf4 / 255, green: 0xf7 / 255, blue: 0xf3 / 255)))
+    .environment(\.colorScheme, .light)
+    .onAppear { helper.refreshAccessibility() }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      helper.refreshAccessibility()
+    }
   }
 }
