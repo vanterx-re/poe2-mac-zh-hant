@@ -543,12 +543,14 @@ struct ContentView: View {
       .padding(.vertical, 20)
     }
     .overlay(alignment: .topTrailing) {
-      VStack(alignment: .trailing, spacing: 8) {
-        updateButton
-        diagnosticButton
-      }
-      .padding(.top, 16)
-      .padding(.trailing, 16)
+      updateButton
+        .padding(.top, 16)
+        .padding(.trailing, 16)
+    }
+    .overlay(alignment: .topLeading) {
+      diagnosticButton
+        .padding(.top, 16)
+        .padding(.leading, 16)
     }
     .onAppear {
       updater.checkOnStartup(model)
