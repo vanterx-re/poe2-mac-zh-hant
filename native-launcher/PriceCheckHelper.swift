@@ -103,7 +103,7 @@ struct PriceCheckControls: View {
       VStack(alignment: .leading, spacing: 2) {
         Text("開啟遊戲內查價")
           .font(.system(size: 14, weight: .semibold))
-        Text("滑鼠停在物品上按快捷鍵（預設 ⌥ Option + D），旁邊會顯示價格。")
+        Text("滑鼠停在物品上按快捷鍵（預設 ⌘ Command + D），旁邊會顯示價格。")
           .font(.system(size: 12))
           .foregroundStyle(.secondary)
         if let error = helper.errorMessage {

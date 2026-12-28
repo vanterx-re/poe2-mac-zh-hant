@@ -56,6 +56,10 @@ check("chat text", dictionary.parse("你好，今天一起打王嗎") == nil)
 check("Chinese search", dictionary.search("神聖").contains { $0.en == "Divine Orb" })
 check("partial unique search", dictionary.search("獵首").first?.en == "Headhunter")
 
+// Text copied from the game in Japanese-slot mode.
+let gloves = dictionary.parse("物品種類: 手套\n稀有度: 稀有\n華麗護手\n--------\n護甲值: 84\n閃避值: 77\n--------\n需求: 42 力量, 42 敏捷\n--------\n物品等級: 79\n--------\n未鑑定（階級 2）\n")
+check("unidentified rare", gloves?.unidentified == true && gloves?.unidentifiedTier == 2 && gloves?.base != nil && gloves?.itemClass == "Gloves")
+
 if CommandLine.arguments.contains("--live") {
   let client = PriceClient()
   let leagues = try await client.leagues()
@@ -73,10 +77,15 @@ if CommandLine.arguments.contains("--live") {
   print("Headhunter", hunter as Any)
   let live = try await client.trade(TradeQuery.named("Goldrim", base: "Felt Cap"))
   check("Goldrim listings", !live.listings.isEmpty)
-  if let similar = rare.flatMap(TradeQuery.similar) {
+  if let similar = rare.flatMap({ TradeQuery.similar($0) }) {
     let result = try await client.trade(similar.query)
     print("similar rings", result.total, result.listings.prefix(3).map { "\($0.amount) \($0.currency)" }, result.page)
     check("rare search accepted", result.total > 0)
+  }
+  if let query = gloves.flatMap(TradeQuery.unidentified) {
+    let result = try await client.trade(query)
+    print("unidentified", gloves?.base?.en ?? "-", result.total, result.listings.prefix(4).map { "\($0.amount) \($0.currency)" })
+    check("unidentified search accepted", result.total > 0)
   }
   var priced = 0, all = 0
   for name in dictionary.names where !name.isUnique {

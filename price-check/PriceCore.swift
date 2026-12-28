@@ -24,6 +24,8 @@ struct ParsedItem {
   var base: ItemName?
   var stats: [StatLine] = []
   var corrupted = false
+  var unidentified = false
+  var unidentifiedTier: Int?
 }
 
 private func normalizeName(_ text: String) -> String {
@@ -176,6 +178,11 @@ final class ItemDictionary {
 
     let body = sections.dropFirst().joined()
     item.corrupted = body.contains { ["corrupted", "已汙染", "コラプト状態"].contains($0.lowercased()) }
+    // The game writes "未鑑定" or "未鑑定（階級 2）".
+    if let line = body.first(where: { $0.range(of: "^(未鑑定|Unidentified|未鑑定品)(\\s*[(（].*)?$", options: .regularExpression) != nil }) {
+      item.unidentified = true
+      item.unidentifiedTier = line.range(of: "\\d+", options: .regularExpression).flatMap { Int(line[$0]) }
+    }
     if item.rarity == .rare || item.rarity == .magic {
       for line in body where !line.hasPrefix("{") {
         let parsed = Self.statKey(line)
@@ -277,9 +284,16 @@ actor PriceClient {
     return (json["result"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
   }
 
-  /// Loads poe.ninja prices, at most once an hour.
+  /// Loads poe.ninja prices, at most once an hour. Older prices stay in use while new ones load.
   func loadPrices() async throws {
-    if let loadedAt, Date().timeIntervalSince(loadedAt) < 3600 { return }
+    if let loadedAt {
+      if Date().timeIntervalSince(loadedAt) >= 3600, loading == nil { Task { try? await refreshPrices() } }
+      return
+    }
+    try await refreshPrices()
+  }
+
+  private func refreshPrices() async throws {
     if let loading { return try await loading.value }
     let current = league
     let task = Task { try await self.fetchPrices(league: current) }
@@ -389,6 +403,10 @@ actor PriceClient {
   }
 
   private func object(_ request: URLRequest, limited: Bool = false) async throws -> [String: Any] {
+    let pause = blockedUntil.timeIntervalSinceNow
+    if limited, pause > 0, pause <= 10 {
+      try await Task.sleep(nanoseconds: UInt64((pause + 0.1) * 1_000_000_000))
+    }
     if limited, blockedUntil > Date() {
       throw PriceError.limited(Int(blockedUntil.timeIntervalSinceNow.rounded(.up)))
     }
@@ -450,8 +468,20 @@ enum TradeQuery {
     return query
   }
 
+  static func unidentified(_ item: ParsedItem) -> [String: Any]? {
+    guard let base = item.base else { return nil }
+    var query = named(nil, base: base.en)
+    var misc: [String: Any] = ["identified": ["option": "false"]]
+    if let tier = item.unidentifiedTier { misc["unidentified_tier"] = ["min": tier] }
+    query["filters"] = [
+      "type_filters": ["filters": ["rarity": ["option": item.rarity == .magic ? "magic" : "rare"]]],
+      "misc_filters": ["filters": misc],
+    ]
+    return query
+  }
+
   /// Finds items of the same kind that share most of the modifiers at 80% or more of their value.
-  static func similar(_ item: ParsedItem) -> (query: [String: Any], required: Int)? {
+  static func similar(_ item: ParsedItem, relaxed: Bool = false) -> (query: [String: Any], required: Int)? {
     guard !item.stats.isEmpty else { return nil }
     let filters: [[String: Any]] = item.stats.flatMap { stat in
       stat.ids.map { id in
@@ -460,7 +490,8 @@ enum TradeQuery {
         return ["id": id, "value": value < 0 ? ["max": bound] : ["min": bound]]
       }
     }
-    let required = item.stats.count <= 2 ? item.stats.count : Int((Double(item.stats.count) * 0.6).rounded(.up))
+    let normal = item.stats.count <= 2 ? item.stats.count : Int((Double(item.stats.count) * 0.6).rounded(.up))
+    let required = relaxed ? max(1, normal - 1) : normal
     var typeFilters: [String: Any] = ["rarity": ["option": item.rarity == .magic ? "magic" : "rare"]]
     var query: [String: Any] = [
       "status": status,
