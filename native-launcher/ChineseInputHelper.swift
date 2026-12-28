@@ -57,9 +57,6 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   private var pending = false
   private var operation = 0
 
-  private var savedClipboard: [NSPasteboardItem]?
-  private var clipboardChangeCount: Int?
-
   private let defaultMessage = "Enter：貼到目前欄位　⌘ Command + Enter：開啟聊天並貼上　Esc：取消\n貼上後不會自動送出聊天訊息。遊戲游標已在聊天欄時，請使用原本的「貼到遊戲」。"
 
   func refreshAccessibility() {
@@ -96,7 +93,6 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       if panel?.isVisible == true { panel?.orderOut(nil) }
       operation += 1
       pending = false
-      restoreClipboard()
       enabled = false
       permissionTimer?.invalidate()
       permissionTimer = nil
@@ -433,42 +429,13 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     activate(targetGame ?? previousApp)
   }
 
-  private func copyPermanently(_ text: String) {
-    savedClipboard = nil
-    clipboardChangeCount = nil
+  // Use the same clipboard writing method as the Copy button and retain the text
+  // so the user can paste it manually if automatic pasting fails.
+  @discardableResult
+  private func copyPermanently(_ text: String) -> Bool {
     let pb = NSPasteboard.general
     pb.clearContents()
-    pb.setString(text, forType: .string)
-  }
-
-  private func prepareClipboard(_ text: String) {
-    restoreClipboard()
-    let pb = NSPasteboard.general
-    savedClipboard = (pb.pasteboardItems ?? []).map { item in
-      let copy = NSPasteboardItem()
-      for type in item.types {
-        if let data = item.data(forType: type) {
-          copy.setData(data, forType: type)
-        }
-      }
-      return copy
-    }
-    pb.clearContents()
-    let item = NSPasteboardItem()
-    item.setString(text, forType: .string)
-    item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-    pb.writeObjects([item])
-    clipboardChangeCount = pb.changeCount
-  }
-
-  func restoreClipboard() {
-    guard let saved = savedClipboard, let count = clipboardChangeCount else { return }
-    savedClipboard = nil
-    clipboardChangeCount = nil
-    let pb = NSPasteboard.general
-    guard pb.changeCount == count else { return }
-    pb.clearContents()
-    if !saved.isEmpty { pb.writeObjects(saved) }
+    return pb.setString(text, forType: .string)
   }
 
   private func submit(openChat: Bool = false) {
@@ -489,6 +456,10 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       return
     }
 
+    guard copyPermanently(text) else {
+      message.stringValue = "無法將文字複製到剪貼簿，請再試一次。"
+      return
+    }
     pending = true
     operation += 1
     let current = operation
@@ -543,12 +514,8 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
         }
       }
 
-      self.prepareClipboard(text)
       let sent = await self.sendPaste(to: game)
-      guard self.operation == current else {
-        self.restoreClipboard()
-        return
-      }
+      guard self.operation == current else { return }
       if sent {
         self.field.stringValue = ""
       } else {
@@ -556,12 +523,6 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
         self.showFailure("遊戲目前不在前景，文字已複製到剪貼簿。")
       }
       self.pending = false
-
-      let count = self.clipboardChangeCount
-      try? await Task.sleep(nanoseconds: 1_500_000_000)
-      if let count, self.clipboardChangeCount == count {
-        self.restoreClipboard()
-      }
     }
   }
 
@@ -641,7 +602,6 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
 
   func shutdown() {
     unregisterHotKey()
-    restoreClipboard()
   }
 }
 
