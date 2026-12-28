@@ -543,9 +543,9 @@ struct ContentView: View {
       .padding(.vertical, 20)
     }
     .overlay(alignment: .topTrailing) {
-      HStack(spacing: 8) {
-        diagnosticButton
+      VStack(alignment: .trailing, spacing: 8) {
         updateButton
+        diagnosticButton
       }
       .padding(.top, 16)
       .padding(.trailing, 16)
