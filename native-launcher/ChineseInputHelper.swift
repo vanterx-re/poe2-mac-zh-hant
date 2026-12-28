@@ -245,7 +245,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     submitButton.bezelStyle = .rounded
     let chatButton = NSButton(title: "開啟聊天並貼上", target: self, action: #selector(openChatAction))
     chatButton.bezelStyle = .rounded
-    chatButton.toolTip = "先按 Enter 開啟遊戲聊天輸入欄，再貼上文字（⌘ Command + Enter）。請在遊戲游標不在聊天欄時使用。"
+    chatButton.toolTip = "先按 Enter 開啟遊戲聊天輸入欄，向下捲動一次，再貼上文字（⌘ Command + Enter）。請在遊戲游標不在聊天欄時使用。"
 
     let spacer = NSView()
     spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -504,14 +504,25 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       }
 
       if openChat {
-        // Send paste immediately after releasing Enter. The game processes
-        // these keyboard events in order, and permission was checked above.
         let opened = await self.sendChatEnter(to: game)
         guard self.operation == current else { return }
         guard opened, !game.isTerminated,
               NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier else {
           self.pending = false
           self.showFailure("無法開啟遊戲聊天欄，文字已複製到剪貼簿。")
+          return
+        }
+
+        // Scrolling the chat window allows the game to accept the paste.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        guard self.operation == current else { return }
+        let scrolled = self.sendChatScroll(to: game)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        guard self.operation == current else { return }
+        guard scrolled, !game.isTerminated,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier else {
+          self.pending = false
+          self.showFailure("無法捲動遊戲聊天視窗，文字已複製到剪貼簿。")
           return
         }
       }
@@ -563,6 +574,29 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     send(down)
     try? await Task.sleep(nanoseconds: 16_000_000)
     send(up)
+    return true
+  }
+
+  private func sendChatScroll(to game: NSRunningApplication) -> Bool {
+    let source = CGEventSource(stateID: .privateState)
+    // A negative vertical delta scrolls down.
+    guard let scroll = CGEvent(scrollWheelEvent2Source: source, units: .line,
+                               wheelCount: 1, wheel1: -3, wheel2: 0, wheel3: 0) else {
+      return false
+    }
+    scroll.flags = []
+    if let location = CGEvent(source: nil)?.location {
+      scroll.location = location
+    }
+    guard !game.isTerminated,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier else {
+      return false
+    }
+    if !CGPreflightPostEventAccess() {
+      scroll.postToPid(game.processIdentifier)
+    } else {
+      scroll.post(tap: .cghidEventTap)
+    }
     return true
   }
 
