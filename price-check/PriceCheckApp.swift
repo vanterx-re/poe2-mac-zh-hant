@@ -41,7 +41,7 @@ enum PriceLog {
     .appendingPathComponent("Library/Logs/PoE2PriceCheck.log")
 
   static func write(_ text: String) {
-    let line = "\(Date().formatted(.iso8601.timeZone(separator: .omitted))) \(text)\n"
+    let line = "\(Date().formatted(date: .numeric, time: .standard)) \(text)\n"
     let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int) ?? 0
     if size < 200_000, let handle = try? FileHandle(forWritingTo: url) {
       defer { try? handle.close() }
