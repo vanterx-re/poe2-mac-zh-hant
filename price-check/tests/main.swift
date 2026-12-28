@@ -1,0 +1,89 @@
+import Foundation
+
+// Usage: tests <names.json> [--live]
+let dictionary = try ItemDictionary(url: URL(fileURLWithPath: CommandLine.arguments[1]))
+var failures = 0
+
+func check(_ label: String, _ condition: Bool) {
+  print(condition ? "ok   \(label)" : "FAIL \(label)")
+  if !condition { failures += 1 }
+}
+
+let divine = dictionary.parse("物品種類: 可堆疊通貨\n稀有度: 通貨\n神聖石\n--------\n堆疊數量: 3 / 10\n--------\n隨機重置物品的數值")
+check("currency", divine?.base?.en == "Divine Orb")
+
+let goldrim = dictionary.parse("物品種類: 頭部\n稀有度: 傳奇\n金縷帽\n毛氈便帽\n--------\n閃避值: 60\n--------\n+35% 全部元素抗性")
+check("unique name", goldrim?.unique?.en == "Goldrim")
+check("unique base", goldrim?.base?.en == "Felt Cap")
+
+let japanese = dictionary.parse("アイテムクラス: 兜\nレアリティ: ユニーク\nゴールドリム\nフェルトの帽子\n--------")
+check("Japanese unique", japanese?.unique?.en == "Goldrim" && japanese?.itemClass == "Helmets")
+
+let english = dictionary.parse("Item Class: Helmets\r\nRarity: Unique\r\nGoldrim\r\nFelt Cap\r\n--------\r\n")
+check("English unique", english?.unique?.en == "Goldrim")
+
+let mixed = dictionary.parse("アイテムクラス: 頭部\nレアリティ: 傳奇\n金縷帽\n毛氈便帽\n--------")
+check("Japanese labels with Chinese names", mixed?.unique?.en == "Goldrim" && mixed?.itemClass == "Helmets")
+
+let unidentified = dictionary.parse("物品種類: 頭部\n稀有度: 傳奇\n精良的 毛氈便帽\n--------\n未鑑定")
+check("unidentified unique", unidentified?.unique == nil && unidentified?.base?.en == "Felt Cap")
+
+let gem = dictionary.parse("物品種類: 未切割的技能寶石\n稀有度: 通貨\n未切割的技能寶石\n--------\n等級: 19\n--------")
+check("uncut gem level", gem?.base?.en == "Uncut Skill Gem (Level 19)")
+
+let rare = dictionary.parse("""
+物品種類: 戒指
+稀有度: 稀有
+末日 之環
+藍玉戒指
+--------
+物品等級: 80
+--------
+{ 前綴 "健壯的" (階級: 2) — 生命 }
++85(80-99) 最大生命
+{ 後綴 "火龍的" (階級: 3) — 元素, 火焰, 抗性 }
++38(36-40)% 火焰抗性
++35% 冰冷抗性
+增加 15% 找到的物品稀有度
+""")
+check("rare modifiers", rare?.stats.count == 4)
+check("life id", rare?.stats.first?.ids.contains("explicit.stat_3299347043") == true && rare?.stats.first?.value == 85)
+
+let magic = dictionary.parse("物品種類: 頭部\n稀有度: 魔法\n健壯的 毛氈便帽 之火龍\n--------")
+check("magic base", magic?.base?.en == "Felt Cap")
+check("ordinary clipboard text", dictionary.parse("https://example.com/some/link") == nil)
+check("chat text", dictionary.parse("你好，今天一起打王嗎") == nil)
+check("Chinese search", dictionary.search("神聖").contains { $0.en == "Divine Orb" })
+check("partial unique search", dictionary.search("獵首").first?.en == "Headhunter")
+
+if CommandLine.arguments.contains("--live") {
+  let client = PriceClient()
+  let leagues = try await client.leagues()
+  print("leagues", leagues)
+  await client.setLeague(leagues[0])
+  let start = Date()
+  try await client.loadPrices()
+  print("reference prices loaded in", Date().timeIntervalSince(start))
+  let orb = await client.quote(currency: "Divine Orb")
+  check("divine reference price", orb?.divine == 1)
+  let gemPrice = await client.quote(currency: "Uncut Skill Gem (Level 19)")
+  print("gem", gemPrice as Any)
+  let hunter = await client.quote(unique: "Headhunter", base: "Heavy Belt", corrupted: false)
+  check("Headhunter reference price", (hunter?.divine ?? 0) > 0)
+  print("Headhunter", hunter as Any)
+  let live = try await client.trade(TradeQuery.named("Goldrim", base: "Felt Cap"))
+  check("Goldrim listings", !live.listings.isEmpty)
+  if let similar = rare.flatMap(TradeQuery.similar) {
+    let result = try await client.trade(similar.query)
+    print("similar rings", result.total, result.listings.prefix(3).map { "\($0.amount) \($0.currency)" }, result.page)
+    check("rare search accepted", result.total > 0)
+  }
+  var priced = 0, all = 0
+  for name in dictionary.names where !name.isUnique {
+    all += 1
+    if await client.quote(currency: name.en) != nil { priced += 1 }
+  }
+  print("bases with a reference price", priced, "of", all)
+}
+print(failures == 0 ? "all passed" : "\(failures) failed")
+exit(failures == 0 ? 0 : 1)
