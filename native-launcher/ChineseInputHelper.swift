@@ -8,29 +8,6 @@ private final class ChineseInputPanel: NSPanel {
   override var canBecomeMain: Bool { false }
 }
 
-private final class PasteClipboardProvider: NSObject, NSPasteboardItemDataProvider, @unchecked Sendable {
-  private let lock = NSLock()
-  private let text: String
-  private var requested = false
-
-  init(text: String) {
-    self.text = text
-  }
-
-  var wasRequested: Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return requested
-  }
-
-  func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
-    lock.lock()
-    requested = true
-    lock.unlock()
-    item.setString(text, forType: type)
-  }
-}
-
 @MainActor
 private func canPasteIntoGame() -> Bool {
   if #available(macOS 27.3, *) {
@@ -70,7 +47,6 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
 
   private var savedClipboard: [NSPasteboardItem]?
   private var clipboardChangeCount: Int?
-  private var clipboardProvider: PasteClipboardProvider?
 
   private let defaultMessage = "Enter：貼到遊戲　Esc：取消。貼上後不會自動送出聊天訊息。"
 
@@ -462,9 +438,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     }
     pb.clearContents()
     let item = NSPasteboardItem()
-    let provider = PasteClipboardProvider(text: text)
-    clipboardProvider = provider
-    item.setDataProvider(provider, forTypes: [.string])
+    item.setString(text, forType: .string)
     item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
     pb.writeObjects([item])
     clipboardChangeCount = pb.changeCount
@@ -523,7 +497,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       }
 
       // Give the game time to regain focus after the panel closes.
-      try? await Task.sleep(nanoseconds: 600_000_000)
+      try? await Task.sleep(nanoseconds: 350_000_000)
       guard self.operation == current else { return }
       guard ready, !game.isTerminated,
             NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier,
@@ -549,17 +523,9 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
       self.pending = false
 
       let count = self.clipboardChangeCount
-      let provider = self.clipboardProvider
       try? await Task.sleep(nanoseconds: 1_500_000_000)
       if let count, self.clipboardChangeCount == count {
-        let unread = sent && provider?.wasRequested == false
-          && NSPasteboard.general.changeCount == count
         self.restoreClipboard()
-        if unread, !self.pending, self.panel?.isVisible == false {
-          self.field.stringValue = text
-          self.copyPermanently(text)
-          self.showFailure("遊戲沒有讀取這次的文字，內容已保留並複製。請先點選遊戲的聊天欄，再按 Enter 重試。")
-        }
       }
     }
   }
@@ -589,14 +555,6 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     up.flags = flag
     modUp.flags = []
 
-    // Keep the paste shortcut independent of the active Chinese input method.
-    let characters = Array("v".utf16)
-    for event in [down, up] {
-      characters.withUnsafeBufferPointer { buffer in
-        event.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: buffer.baseAddress)
-      }
-    }
-
     guard NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier else {
       return false
     }
@@ -610,18 +568,10 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
         event.post(tap: .cghidEventTap)
       }
     }
-    // Separate events so the game can process the modifier before the paste key.
     send(modDown)
-    try? await Task.sleep(nanoseconds: 80_000_000)
-    guard !game.isTerminated,
-          NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier else {
-      send(modUp)
-      return false
-    }
     send(down)
-    try? await Task.sleep(nanoseconds: 100_000_000)
+    try? await Task.sleep(nanoseconds: 60_000_000)
     send(up)
-    try? await Task.sleep(nanoseconds: 80_000_000)
     send(modUp)
     return true
   }
