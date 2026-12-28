@@ -4,8 +4,20 @@ import Carbon
 import SwiftUI
 
 private final class ChineseInputPanel: NSPanel {
+  var onOpenChat: (() -> Void)?
+
   override var canBecomeKey: Bool { true }
   override var canBecomeMain: Bool { false }
+
+  override func performKeyEquivalent(with event: NSEvent) -> Bool {
+    let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
+    if event.type == .keyDown, modifiers == .command,
+       event.keyCode == UInt16(kVK_Return) || event.keyCode == UInt16(kVK_ANSI_KeypadEnter) {
+      if !event.isARepeat { onOpenChat?() }
+      return true
+    }
+    return super.performKeyEquivalent(with: event)
+  }
 }
 
 @MainActor
@@ -48,7 +60,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   private var savedClipboard: [NSPasteboardItem]?
   private var clipboardChangeCount: Int?
 
-  private let defaultMessage = "Enter：貼到遊戲　Esc：取消。貼上後不會自動送出聊天訊息。"
+  private let defaultMessage = "Enter：貼到目前欄位　⌘ Command + Enter：開啟聊天並貼上　Esc：取消\n貼上後不會自動送出聊天訊息。遊戲游標已在聊天欄時，請使用原本的「貼到遊戲」。"
 
   func refreshAccessibility() {
     let current = canPasteIntoGame()
@@ -198,7 +210,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   private func buildPanel() -> ChineseInputPanel {
     if let panel { return panel }
     let p = ChineseInputPanel(
-      contentRect: NSRect(x: 0, y: 0, width: 480, height: 190),
+      contentRect: NSRect(x: 0, y: 0, width: 620, height: 190),
       styleMask: [.titled, .closable, .nonactivatingPanel],
       backing: .buffered, defer: false)
     p.title = "PoE 2 中文輸入"
@@ -210,6 +222,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     p.becomesKeyOnlyIfNeeded = false
     p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     p.delegate = self
+    p.onOpenChat = { [weak self] in self?.submit(openChat: true) }
 
     field.placeholderString = "在這裡輸入中文"
     field.font = .systemFont(ofSize: 18)
@@ -233,10 +246,13 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     copyButton.bezelStyle = .rounded
     let submitButton = NSButton(title: "貼到遊戲", target: self, action: #selector(submitAction))
     submitButton.bezelStyle = .rounded
+    let chatButton = NSButton(title: "開啟聊天並貼上", target: self, action: #selector(openChatAction))
+    chatButton.bezelStyle = .rounded
+    chatButton.toolTip = "先按 Enter 開啟遊戲聊天輸入欄，再貼上文字（⌘ Command + Enter）。請在遊戲游標不在聊天欄時使用。"
 
     let spacer = NSView()
     spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-    let buttons = NSStackView(views: [permissionButton, spacer, cancelButton, copyButton, submitButton])
+    let buttons = NSStackView(views: [permissionButton, spacer, cancelButton, copyButton, submitButton, chatButton])
     buttons.orientation = .horizontal
     buttons.spacing = 8
 
@@ -389,6 +405,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
 
   @objc private func cancelAction() { cancel() }
   @objc private func submitAction() { submit() }
+  @objc private func openChatAction() { submit(openChat: true) }
 
   @objc private func copyAction() {
     let text = currentText()
@@ -454,7 +471,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     if !saved.isEmpty { pb.writeObjects(saved) }
   }
 
-  private func submit() {
+  private func submit(openChat: Bool = false) {
     guard !pending else { return }
     if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() { return }
     let text = currentText()
@@ -508,6 +525,24 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
         return
       }
 
+      if openChat {
+        let opened = await self.sendChatEnter(to: game)
+        guard self.operation == current else { return }
+        if opened {
+          // Wait for the game to focus its chat input before pasting.
+          try? await Task.sleep(nanoseconds: 300_000_000)
+          guard self.operation == current else { return }
+        }
+        guard opened, !game.isTerminated,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier,
+              canPasteIntoGame() else {
+          self.pending = false
+          self.copyPermanently(text)
+          self.showFailure("無法開啟遊戲聊天欄，文字已複製到剪貼簿。")
+          return
+        }
+      }
+
       self.prepareClipboard(text)
       let sent = await self.sendPaste(to: game)
       guard self.operation == current else {
@@ -536,6 +571,34 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
     permissionButton.isHidden = canPasteIntoGame()
     panel.makeKeyAndOrderFront(nil)
     panel.makeFirstResponder(field)
+  }
+
+  private func sendChatEnter(to game: NSRunningApplication) async -> Bool {
+    let source = CGEventSource(stateID: .privateState)
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Return), keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Return), keyDown: false) else {
+      return false
+    }
+    down.flags = []
+    up.flags = []
+
+    guard !game.isTerminated,
+          NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier else {
+      return false
+    }
+    let direct = !CGPreflightPostEventAccess()
+    let pid = game.processIdentifier
+    func send(_ event: CGEvent) {
+      if direct {
+        event.postToPid(pid)
+      } else {
+        event.post(tap: .cghidEventTap)
+      }
+    }
+    send(down)
+    try? await Task.sleep(nanoseconds: 60_000_000)
+    send(up)
+    return true
   }
 
   private func sendPaste(to game: NSRunningApplication) async -> Bool {
