@@ -507,8 +507,8 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
         let opened = await self.sendChatEnter(to: game)
         guard self.operation == current else { return }
         if opened {
-          // Wait for the game to focus its chat input before pasting.
-          try? await Task.sleep(nanoseconds: 300_000_000)
+          // Paste shortly after opening chat, while its input still accepts text.
+          try? await Task.sleep(nanoseconds: 80_000_000)
           guard self.operation == current else { return }
         }
         guard opened, !game.isTerminated,
