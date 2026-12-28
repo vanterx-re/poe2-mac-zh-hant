@@ -493,7 +493,9 @@ struct ContentView: View {
       VStack(spacing: 12) {
         brand
         actions
-        ChineseInputControls()
+        if ChineseInputHelper.isAvailable {
+          ChineseInputControls()
+        }
         statusRow
         logPanel
       }

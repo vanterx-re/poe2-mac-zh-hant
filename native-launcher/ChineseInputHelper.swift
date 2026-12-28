@@ -33,6 +33,8 @@ private func canPasteIntoGame() -> Bool {
 @MainActor
 final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate, NSWindowDelegate {
   static let shared = ChineseInputHelper()
+  // Temporarily disabled because pasting into the game is unreliable.
+  static let isAvailable = false
   static let hotKeyLabel = "⌃ Control + ⌥ Option + Z"
 
   @Published private(set) var enabled = false
@@ -66,12 +68,17 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   }
 
   func start() {
+    guard Self.isAvailable else {
+      UserDefaults.standard.set(false, forKey: "chineseInput.enabled")
+      return
+    }
     if UserDefaults.standard.bool(forKey: "chineseInput.enabled") {
       setEnabled(true)
     }
   }
 
   func setEnabled(_ value: Bool) {
+    if value && !Self.isAvailable { return }
     errorMessage = nil
     if value {
       guard registerHotKey() else {
@@ -277,7 +284,7 @@ final class ChineseInputHelper: NSObject, ObservableObject, NSTextFieldDelegate,
   }
 
   func show() {
-    guard !pending else { return }
+    guard Self.isAvailable, !pending else { return }
     rememberMainWindow()
     let p = buildPanel()
     if p.isVisible {
