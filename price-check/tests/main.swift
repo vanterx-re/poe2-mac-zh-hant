@@ -60,6 +60,41 @@ check("partial unique search", dictionary.search("獵首").first?.en == "Headhun
 let gloves = dictionary.parse("物品種類: 手套\n稀有度: 稀有\n華麗護手\n--------\n護甲值: 84\n閃避值: 77\n--------\n需求: 42 力量, 42 敏捷\n--------\n物品等級: 79\n--------\n未鑑定（階級 2）\n")
 check("unidentified rare", gloves?.unidentified == true && gloves?.unidentifiedTier == 2 && gloves?.base != nil && gloves?.itemClass == "Gloves")
 
+// Text copied from the game with advanced descriptions on.
+let boots = dictionary.parse("""
+物品種類: 鞋子
+稀有度: 稀有
+昏暗 套靴
+龍鱗長靴
+--------
+品質: +20% (augmented)
+閃避值: 515 (augmented)
+--------
+需求: 等級 75, 101 敏捷
+--------
+插槽: S\u{20}
+--------
+物品等級: 82
+--------
+增加5%移動速度 (rune)
+--------
+{ 前綴 "獵豹的"(階層：2) — 速度 }
+增加30%移動速度
+{ 前綴 "幻象的"(階層：3) — 閃避 }
+增加76(68-79)%閃避值
+{ 前綴 "運動員的"(階層：1) — 生命 }
++158(140-159)最大生命
+{ 後綴 "繞行之"(階層：2) — 閃避 }
+獲得等同20(18-20)%閃避值的偏斜值
+{ 後綴 "冰之"(階層：2) — 元素,冰冷,抗性 }
++36(36-40)%冰冷抗性
+{ 後綴 "幻影之"(階層：1) — 能力 }
++33(31-33)點敏捷
+""")
+check("real rare boots", boots?.stats.count == 6 && boots?.base?.en == "Dragonscale Boots" && boots?.fromGame == true)
+check("rune does not hide movement speed", boots?.stats.first?.value == 30)
+check("typed name is not game text", dictionary.parse("神聖石")?.fromGame == false)
+
 if CommandLine.arguments.contains("--live") {
   let client = PriceClient()
   let leagues = try await client.leagues()

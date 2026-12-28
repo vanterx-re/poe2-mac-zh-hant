@@ -26,6 +26,8 @@ struct ParsedItem {
   var corrupted = false
   var unidentified = false
   var unidentifiedTier: Int?
+  /// True for text copied from the game, which starts with the item class and rarity.
+  var fromGame = false
 }
 
 private func normalizeName(_ text: String) -> String {
@@ -149,6 +151,7 @@ final class ItemDictionary {
     }
     guard let first = nameLines.first else { return nil }
     item.title = first
+    item.fromGame = sawLabel
 
     let cleaned = nameLines.map {
       replace("^(精良的|卓越|Superior|Exceptional|上質な)\\s*", in: $0, with: "")
@@ -184,11 +187,13 @@ final class ItemDictionary {
       item.unidentifiedTier = line.range(of: "\\d+", options: .regularExpression).flatMap { Int(line[$0]) }
     }
     if item.rarity == .rare || item.rarity == .magic {
-      for line in body where !line.hasPrefix("{") {
+      // Runes and enchantments can be replaced, so they do not describe the item itself.
+      for line in body where !line.hasPrefix("{") && !line.hasSuffix("(rune)") && !line.hasSuffix("(enchant)") {
         let parsed = Self.statKey(line)
         guard let ids = statIDs[parsed.key] else { continue }
-        let kinds = Set(ids.map { $0.prefix { $0 != "." } })
-        let preferred = kinds.contains("explicit") ? ids.filter { $0.hasPrefix("explicit.") } : ids
+        let kind = line.hasSuffix("(implicit)") ? "implicit." : "explicit."
+        let matching = ids.filter { $0.hasPrefix(kind) }
+        let preferred = matching.isEmpty ? ids : matching
         let stat = StatLine(text: line, ids: Array(Set(preferred)).sorted(), value: parsed.value)
         if !item.stats.contains(where: { $0.ids == stat.ids }) { item.stats.append(stat) }
       }

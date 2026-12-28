@@ -23,12 +23,12 @@ final class PriceCheckHelper: ObservableObject {
   func start() {
     guard isAvailable else { return }
     // Restart a running copy so it matches this launcher after an update.
-    if enabled { apply(true, showGuide: false) }
+    if enabled { apply(true) }
   }
 
   func setEnabled(_ value: Bool) {
     save(value)
-    apply(value, showGuide: value)
+    apply(value)
   }
 
   private func save(_ value: Bool) {
@@ -55,7 +55,7 @@ final class PriceCheckHelper: ObservableObject {
     exitWatcher = nil
   }
 
-  private func apply(_ value: Bool, showGuide: Bool) {
+  private func apply(_ value: Bool) {
     errorMessage = nil
     operation += 1
     let current = operation
@@ -67,7 +67,7 @@ final class PriceCheckHelper: ObservableObject {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.addsToRecentItems = false
-        configuration.arguments = ["--from-launcher"] + (showGuide ? ["--guide"] : [])
+        configuration.arguments = ["--from-launcher"]
         do {
           let app = try await NSWorkspace.shared.openApplication(at: appURL, configuration: configuration)
           guard operation == current else { return }
@@ -103,7 +103,7 @@ struct PriceCheckControls: View {
       VStack(alignment: .leading, spacing: 2) {
         Text("開啟遊戲內查價")
           .font(.system(size: 14, weight: .semibold))
-        Text("滑鼠停在物品上按快捷鍵（預設 ⌘ Command + D），旁邊會顯示價格。")
+        Text("滑鼠停在物品上按 ⌘ Command + C，旁邊會顯示價格。")
           .font(.system(size: 12))
           .foregroundStyle(.secondary)
         if let error = helper.errorMessage {

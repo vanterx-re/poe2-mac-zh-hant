@@ -88,12 +88,6 @@ final class PriceModel: ObservableObject {
     listTitle = nil; rows = []; status = nil; loading = false; page = nil; query = ""
   }
 
-  func startReading() {
-    reset()
-    needsPermission = false
-    status = "讀取物品中…"
-  }
-
   func select(_ name: ItemName) {
     var item = ParsedItem()
     item.title = name.zh
@@ -376,6 +370,8 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   private var hideTimer: Timer?
   private var leagues: [String] = []
   private var anchor = NSPoint.zero
+  private var clipboardTimer: Timer?
+  private var clipboardCount = 0
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     Self.shared = self
@@ -406,7 +402,6 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
       if let index = CommandLine.arguments.firstIndex(of: "--demo"), CommandLine.arguments.count > index + 2 {
         await demo(input: CommandLine.arguments[index + 1], output: CommandLine.arguments[index + 2])
       } else {
-        if CommandLine.arguments.contains("--guide"), !canSendKeys() { showPermissionGuide() }
         try? await model.client.loadPrices()
       }
     }
@@ -463,7 +458,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   func menuNeedsUpdate(_ menu: NSMenu) {
     menu.removeAllItems()
-    let hint = NSMenuItem(title: "遊戲中指著物品按 \(HotKeyChoice.current.label)", action: nil, keyEquivalent: "")
+    let hint = NSMenuItem(title: "遊戲中指著物品按 ⌘ Command + C", action: nil, keyEquivalent: "")
     hint.isEnabled = false
     menu.addItem(hint)
     menu.addItem(item("搜尋物品價格…", #selector(openSearch)))
@@ -481,7 +476,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     league.submenu = leagueMenu
     menu.addItem(league)
 
-    let keys = NSMenuItem(title: "快捷鍵", action: nil, keyEquivalent: "")
+    let keys = NSMenuItem(title: "備用快捷鍵", action: nil, keyEquivalent: "")
     let keyMenu = NSMenu()
     for choice in HotKeyChoice.all {
       let entry = item(choice.label, #selector(chooseHotKey(_:)))
@@ -544,6 +539,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     } else if !inGame {
       release(&priceKey)
     }
+    watchClipboard(inGame)
     updateEscape()
   }
 
@@ -561,6 +557,40 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   // MARK: Price check
 
+  /// Shows the price when the player copies an item with the game's own ⌘C.
+  /// This needs no permission and does not depend on the game accepting simulated keys.
+  private func watchClipboard(_ inGame: Bool) {
+    if !inGame {
+      clipboardTimer?.invalidate()
+      clipboardTimer = nil
+    } else if clipboardTimer == nil {
+      clipboardCount = NSPasteboard.general.changeCount
+      clipboardTimer = Timer.scheduledTimer(withTimeInterval: 0.06, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated { self?.checkClipboard() }
+      }
+    }
+  }
+
+  private func checkClipboard() {
+    let count = NSPasteboard.general.changeCount
+    guard !busy, count != clipboardCount else { return }
+    clipboardCount = count
+    guard let text = NSPasteboard.general.string(forType: .string),
+          let item = model.dictionary.parse(text), item.fromGame else { return }
+    log(text, item, source: "clipboard", started: Date())
+    Task { await display(item, at: NSEvent.mouseLocation, started: Date()) }
+  }
+
+  private func display(_ item: ParsedItem, at mouse: NSPoint, started: Date) async {
+    model.reset()
+    model.needsPermission = false
+    let lookup = Task { await model.show(item) }
+    await Task.yield()
+    present(at: mouse)
+    await lookup.value
+    PriceLog.write("shown after \(milliseconds(since: started)) ms, rows \(model.rows.count), price \(model.price ?? "-"), status \(model.status ?? "-")")
+  }
+
   private func checkHoveredItem() {
     guard !busy, let game = NSWorkspace.shared.frontmostApplication, isGame(game) else { return }
     busy = true
@@ -568,40 +598,38 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let started = Date()
     let wasVisible = panel.isVisible
     let allowed = canSendKeys()
-    model.startReading()
-    present(at: mouse)
     Task {
-      let text = allowed ? await copyItem(from: game) : NSPasteboard.general.string(forType: .string)
+      // The game ignores keys while the search field has the keyboard.
+      if panel.isKeyWindow {
+        hide()
+        try? await Task.sleep(nanoseconds: 150_000_000)
+      }
+      let text = allowed ? await copyItem(from: game) : nil
+      clipboardCount = NSPasteboard.general.changeCount
       busy = false
       let item = text.flatMap { model.dictionary.parse($0) }
-      log(text, item, allowed: allowed, started: started)
+      log(text, item, source: "hotkey, permission \(allowed)", started: started)
       if let item {
-        scheduleHide()
-        await model.show(item)
-        PriceLog.write("shown after \(milliseconds(since: started)) ms, rows \(model.rows.count), price \(model.price ?? "-"), status \(model.status ?? "-")")
+        await display(item, at: mouse, started: started)
         return
       }
-      if wasVisible, allowed, text == nil {
+      if wasVisible {
         hide()
         return
       }
       model.reset()
       model.needsPermission = !allowed
-      if allowed {
-        model.status = text == nil
-          ? "沒有讀到物品。請把滑鼠停在物品上再按一次，或直接輸入名稱。"
-          : "讀到的文字不是可辨識的物品，可以直接輸入名稱。"
-        focusSearch()
-      } else {
-        model.status = "尚未取得權限，無法自動讀取物品。你可以先指著物品按 ⌘ Command + C，再按 \(HotKeyChoice.current.label)。"
-      }
+      model.status = allowed
+        ? "遊戲沒有回應。請把滑鼠停在物品上，直接按 ⌘ Command + C。"
+        : "請把滑鼠停在物品上，直接按 ⌘ Command + C。若要使用 \(HotKeyChoice.current.label)，需要先設定權限。"
+      present(at: mouse)
     }
   }
 
   private func milliseconds(since date: Date) -> Int { Int(-date.timeIntervalSinceNow * 1000) }
 
-  private func log(_ text: String?, _ item: ParsedItem?, allowed: Bool, started: Date) {
-    var line = "read \(milliseconds(since: started)) ms, permission \(allowed), copy key \(UserDefaults.standard.string(forKey: "copyKey") ?? "unknown")"
+  private func log(_ text: String?, _ item: ParsedItem?, source: String, started: Date) {
+    var line = "\(source): read \(milliseconds(since: started)) ms, copy key \(UserDefaults.standard.string(forKey: "copyKey") ?? "unknown")"
     if let item {
       line += ", item \(item.unique?.en ?? "-") / \(item.base?.en ?? "-"), class \(item.itemClass ?? "-"), modifiers \(item.stats.count)"
       // Item text is only logged when it was recognised, so other clipboard contents are never written.
@@ -618,7 +646,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     func held() -> CGEventFlags { CGEventSource.flagsState(.combinedSessionState).intersection(modifiers) }
     let known = UserDefaults.standard.string(forKey: "copyKey")
     // The native client uses Command. Control covers setups that keep the Windows shortcut.
-    let attempts = known.map { [$0, $0] } ?? ["command", "control", "command"]
+    let attempts = known.map { [$0, $0] } ?? ["command", "control"]
     let pasteboard = NSPasteboard.general
     let previous = pasteboard.string(forType: .string)
     for name in attempts {
@@ -628,7 +656,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
       }
       let before = pasteboard.changeCount
       guard await sendCopy(name == "control" ? kVK_Control : kVK_Command, flag, pressModifier: !held().contains(flag), to: game) else { return nil }
-      for _ in 0..<25 {
+      for _ in 0..<40 {
         if pasteboard.changeCount != before, let text = pasteboard.string(forType: .string) {
           UserDefaults.standard.set(name, forKey: "copyKey")
           if let previous, previous != text {
@@ -661,7 +689,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     }
     if pressModifier { send(modifierDown) }
     send(down)
-    try? await Task.sleep(nanoseconds: 40_000_000)
+    try? await Task.sleep(nanoseconds: 60_000_000)
     send(up)
     if pressModifier { send(modifierUp) }
     return true
