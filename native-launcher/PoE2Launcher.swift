@@ -543,9 +543,12 @@ struct ContentView: View {
       .padding(.vertical, 20)
     }
     .overlay(alignment: .topTrailing) {
-      updateButton
-        .padding(.top, 16)
-        .padding(.trailing, 16)
+      HStack(spacing: 8) {
+        diagnosticButton
+        updateButton
+      }
+      .padding(.top, 16)
+      .padding(.trailing, 16)
     }
     .onAppear {
       updater.checkOnStartup(model)
@@ -596,6 +599,39 @@ struct ContentView: View {
       )
       .ignoresSafeArea()
     }
+  }
+
+  private var diagnosticButton: some View {
+    let disabled = model.isRunning || updater.isUpdating
+    return Button {
+      let actions = DiagnosticMenuActions(model: model)
+      let menu = NSMenu()
+      let defaultItem = NSMenuItem(title: "檢查遊戲檔案", action: #selector(DiagnosticMenuActions.checkDefault), keyEquivalent: "")
+      let otherItem = NSMenuItem(title: "檢查其他資料夾…", action: #selector(DiagnosticMenuActions.checkOther), keyEquivalent: "")
+      defaultItem.target = actions
+      otherItem.target = actions
+      menu.addItem(defaultItem)
+      menu.addItem(otherItem)
+      defer { withExtendedLifetime(actions) {} }
+      menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: "checkmark.shield")
+        Text("檢查遊戲檔案")
+        Image(systemName: "chevron.down")
+          .font(.system(size: 8, weight: .semibold))
+      }
+      .font(.system(size: 12, weight: .semibold))
+      .foregroundStyle(jade)
+      .padding(.horizontal, 11)
+      .padding(.vertical, 6)
+      .background(Capsule().fill(Color.white.opacity(0.75)))
+      .overlay(Capsule().stroke(jade.opacity(0.3), lineWidth: 1))
+      .opacity(disabled ? 0.6 : 1)
+    }
+    .buttonStyle(.plain)
+    .disabled(disabled)
+    .help("檢查目前的遊戲檔與備份，或選擇其他遊戲資料夾")
   }
 
   private var updateButton: some View {
@@ -784,47 +820,6 @@ struct ContentView: View {
 
   private var logPanel: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 10) {
-        Button {
-          model.run(.diagnose)
-        } label: {
-          Label("檢查遊戲檔案", systemImage: "checkmark.shield")
-            .font(.system(size: 14, weight: .bold))
-            .lineLimit(1)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .foregroundStyle(Color.white)
-            .background(jade)
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .help("唯讀檢查目前的遊戲檔與備份，列出有問題的檔案")
-        .disabled(model.isRunning || updater.isUpdating)
-
-        Button {
-          model.diagnoseOtherDirectory()
-        } label: {
-          Label("檢查其他資料夾…", systemImage: "externaldrive")
-            .font(.system(size: 14, weight: .bold))
-            .lineLimit(1)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
-            .foregroundStyle(ink)
-            .background(Color.white.opacity(0.85))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-              RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(jade, lineWidth: 1.5)
-            )
-            .contentShape(Rectangle())
-        }
-        .help("選擇外接硬碟等其他位置的遊戲資料夾進行檢查")
-        .disabled(model.isRunning || updater.isUpdating)
-      }
-      .buttonStyle(.plain)
-      .opacity(model.isRunning || updater.isUpdating ? 0.5 : 1)
-      .padding(.bottom, 4)
-
       HStack(spacing: 14) {
         Text("執行日誌")
           .font(.system(size: 11, weight: .semibold))
@@ -888,6 +883,27 @@ struct ContentView: View {
     }
   }
 
+}
+
+@MainActor
+private final class DiagnosticMenuActions: NSObject {
+  private let model: LauncherModel
+
+  init(model: LauncherModel) {
+    self.model = model
+  }
+
+  @objc func checkDefault() {
+    DispatchQueue.main.async { [model] in
+      model.run(.diagnose)
+    }
+  }
+
+  @objc func checkOther() {
+    DispatchQueue.main.async { [model] in
+      model.diagnoseOtherDirectory()
+    }
+  }
 }
 
 struct RestoreButtonStyle: ButtonStyle {
