@@ -784,32 +784,73 @@ struct ContentView: View {
 
   private var logPanel: some View {
     VStack(alignment: .leading, spacing: 8) {
+      HStack(spacing: 10) {
+        Button {
+          model.run(.diagnose)
+        } label: {
+          Label("檢查遊戲檔案", systemImage: "checkmark.shield")
+            .font(.system(size: 14, weight: .bold))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .foregroundStyle(Color.white)
+            .background(jade)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(Rectangle())
+        }
+        .help("唯讀檢查目前的遊戲檔與備份，列出有問題的檔案")
+        .disabled(model.isRunning || updater.isUpdating)
+
+        Button {
+          model.diagnoseOtherDirectory()
+        } label: {
+          Label("檢查其他資料夾…", systemImage: "externaldrive")
+            .font(.system(size: 14, weight: .bold))
+            .lineLimit(1)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .foregroundStyle(ink)
+            .background(Color.white.opacity(0.85))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(jade, lineWidth: 1.5)
+            )
+            .contentShape(Rectangle())
+        }
+        .help("選擇外接硬碟等其他位置的遊戲資料夾進行檢查")
+        .disabled(model.isRunning || updater.isUpdating)
+      }
+      .buttonStyle(.plain)
+      .opacity(model.isRunning || updater.isUpdating ? 0.5 : 1)
+      .padding(.bottom, 4)
+
       HStack(spacing: 14) {
         Text("執行日誌")
           .font(.system(size: 11, weight: .semibold))
           .tracking(1.5)
           .foregroundStyle(inkSoft)
         Spacer()
-        Button("檢查遊戲檔案") {
-          model.run(.diagnose)
-        }
-        .help("唯讀檢查目前的遊戲檔與備份，列出有問題的檔案")
-        .disabled(model.isRunning || updater.isUpdating)
-
-        Button("檢查其他資料夾…") {
-          model.diagnoseOtherDirectory()
-        }
-        .help("選擇外接硬碟等其他位置的遊戲資料夾進行檢查")
-        .disabled(model.isRunning || updater.isUpdating)
-
-        Button("複製日誌") {
+        Button {
           model.copyLog()
+        } label: {
+          Label("複製日誌", systemImage: "doc.on.doc")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.85))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(ink.opacity(0.3), lineWidth: 1)
+            )
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
         .disabled(model.lines.isEmpty)
+        .opacity(model.lines.isEmpty ? 0.55 : 1)
       }
-      .font(.system(size: 11))
-      .buttonStyle(.plain)
-      .foregroundStyle(ink)
 
       ScrollViewReader { proxy in
         ScrollView {
