@@ -27,13 +27,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.setActivationPolicy(.regular)
     NSApp.activate(ignoringOtherApps: true)
+    MainActor.assumeIsolated {
+      ChineseInputHelper.shared.start()
+    }
   }
 
   func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-    true
+    MainActor.assumeIsolated {
+      !ChineseInputHelper.shared.enabled
+    }
+  }
+
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    if !flag {
+      return MainActor.assumeIsolated {
+        !ChineseInputHelper.shared.reopenLauncher()
+      }
+    }
+    return true
   }
 
   func applicationWillTerminate(_ notification: Notification) {
+    MainActor.assumeIsolated {
+      ChineseInputHelper.shared.shutdown()
+    }
     if let directory = LauncherUpdater.downloadDirectory {
       try? FileManager.default.removeItem(at: directory)
     }
@@ -46,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 enum LauncherAction: String {
   case restore
+  case diagnose
   case play
   case playOptimized
   case playJapaneseFull
@@ -60,6 +78,7 @@ enum LauncherAction: String {
   var arguments: [String] {
     switch self {
     case .restore: return ["--restore"]
+    case .diagnose: return ["--launcher"]
     case .play: return ["--play"]
     case .playOptimized: return ["--play", "--optimize-effects"]
     case .playJapaneseFull: return ["--play", "--mode", "japanese-slot"]
@@ -72,6 +91,7 @@ enum LauncherAction: String {
   var label: String {
     switch self {
     case .restore: return "還原原版（更新遊戲用）"
+    case .diagnose: return "檢查遊戲檔案"
     case .play: return "蓋英文中文化（市集英文）"
     case .playOptimized: return "蓋英文中文化＋特效優化（市集英文）"
     case .playJapaneseFull: return "蓋日文全中文化（市集日文）"
@@ -281,6 +301,7 @@ final class LauncherModel: ObservableObject {
   func clearQuarantine(at root: URL) {
     let names = [
       "啟動器.command",
+      "檢查遊戲檔案.command",
       "runtime/node",
       "lib/ggpk-fileops",
       "PoE2一鍵繁中啟動器.app",
@@ -307,11 +328,32 @@ final class LauncherModel: ObservableObject {
     task.waitUntilExit()
   }
 
-  func run(_ action: LauncherAction, customOptions: [String] = []) {
+  func diagnoseOtherDirectory() {
+    guard !isRunning, !LauncherUpdater.shared.isUpdating else { return }
+    let panel = NSOpenPanel()
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.allowsMultipleSelection = false
+    panel.message = "請選擇含有 Content.ggpk 的遊戲資料夾"
+    panel.prompt = "檢查"
+    panel.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+    if panel.runModal() == .OK, let url = panel.url {
+      run(.diagnose, diagnosticDirectory: url.path)
+    }
+  }
+
+  func copyLog() {
+    let text = lines.map(\.text).joined(separator: "\n")
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(text, forType: .string)
+  }
+
+  func run(_ action: LauncherAction, customOptions: [String] = [], diagnosticDirectory: String? = nil) {
     guard !isRunning, !LauncherUpdater.shared.isUpdating else { return }
     let isCustom = action == .playCustom || action == .playJapaneseFullCustom
     if isCustom && customOptions.isEmpty { return }
     let arguments = action.arguments + (isCustom ? ["--custom-effects", customOptions.joined(separator: ",")] : [])
+      + (action == .diagnose ? diagnosticDirectory.map { [$0] } ?? [] : [])
 
     var root = toolRoot
     if root == nil {
@@ -336,7 +378,7 @@ final class LauncherModel: ObservableObject {
     rememberToolRoot(root)
 
     let nodeURL = root.appendingPathComponent("runtime/node")
-    let applyURL = root.appendingPathComponent("apply.mjs")
+    let applyURL = root.appendingPathComponent(action == .diagnose ? "檢查遊戲檔案.command" : "apply.mjs")
     let helperURL = root.appendingPathComponent("lib/ggpk-fileops")
     ensureExecutable(nodeURL)
     ensureExecutable(helperURL)
@@ -346,7 +388,7 @@ final class LauncherModel: ObservableObject {
           FileManager.default.fileExists(atPath: applyURL.path) else {
       lines = [
         LogLine(
-          text: "缺少 runtime/node 或 apply.mjs。GitHub「Source code」ZIP 不含執行檔；請改下載 Releases 的完整 PoE2-Mac-ZhHant.zip。",
+          text: "缺少 runtime/node 或 \(applyURL.lastPathComponent)。GitHub「Source code」ZIP 不含執行檔；請改下載 Releases 的完整 PoE2-Mac-ZhHant.zip。",
           isError: true
         ),
       ]
@@ -364,13 +406,24 @@ final class LauncherModel: ObservableObject {
     lines = []
     isRunning = true
     status = .running(action.label)
-    append("—— 開始：\(action.label)（apply.mjs \(arguments.joined(separator: " "))）——", isError: false)
+    if action == .diagnose {
+      append("—— 開始：\(action.label) ——", isError: false)
+    } else {
+      append("—— 開始：\(action.label)（apply.mjs \(arguments.joined(separator: " "))）——", isError: false)
+    }
 
     let process = Process()
-    process.executableURL = nodeURL
+    if action == .diagnose {
+      process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    } else {
+      process.executableURL = nodeURL
+    }
     process.arguments = [applyURL.path] + arguments
     process.currentDirectoryURL = root
     var env = ProcessInfo.processInfo.environment
+    if action == .diagnose {
+      env["POE2_DIAGNOSTIC_TOOL_ROOT"] = root.path
+    }
     if env["LANG"] == nil || env["LANG"]?.isEmpty == true {
       env["LANG"] = "zh_TW.UTF-8"
     }
@@ -442,6 +495,9 @@ final class LauncherModel: ObservableObject {
     if exitCode == 0 {
       append("—— 完成：\(action.label) ——", isError: false)
       status = .ok("完成：\(action.label)")
+    } else if action == .diagnose && exitCode == 2 {
+      append("—— 檢查完成：發現有問題的檔案 ——", isError: true)
+      status = .err("檢查完成：發現有問題的檔案")
     } else {
       append("—— 結束（代碼 \(exitCode)）：\(action.label) ——", isError: true)
       status = .err("失敗：\(action.label)（代碼 \(exitCode)）")
@@ -449,7 +505,8 @@ final class LauncherModel: ObservableObject {
   }
 
   private func append(_ text: String, isError: Bool) {
-    lines.append(LogLine(text: text, isError: isError))
+    let diagnosticError = text.hasPrefix("[有問題]") || text.hasPrefix("有問題的檔案：") || text.hasPrefix("檢查失敗：")
+    lines.append(LogLine(text: text, isError: isError || diagnosticError))
     if lines.count > maxLines {
       lines.removeFirst(lines.count - maxLines)
     }
@@ -476,6 +533,9 @@ struct ContentView: View {
       VStack(spacing: 12) {
         brand
         actions
+        if ChineseInputHelper.isAvailable {
+          ChineseInputControls()
+        }
         statusRow
         logPanel
       }
@@ -487,8 +547,16 @@ struct ContentView: View {
         .padding(.top, 16)
         .padding(.trailing, 16)
     }
+    .overlay(alignment: .topLeading) {
+      diagnosticButton
+        .padding(.top, 16)
+        .padding(.leading, 16)
+    }
     .onAppear {
       updater.checkOnStartup(model)
+      DispatchQueue.main.async {
+        ChineseInputHelper.shared.rememberMainWindow()
+      }
     }
     .sheet(isPresented: $model.showingCustom) {
       CustomOptimizationView(save: { settings in
@@ -533,6 +601,39 @@ struct ContentView: View {
       )
       .ignoresSafeArea()
     }
+  }
+
+  private var diagnosticButton: some View {
+    let disabled = model.isRunning || updater.isUpdating
+    return Button {
+      let actions = DiagnosticMenuActions(model: model)
+      let menu = NSMenu()
+      let defaultItem = NSMenuItem(title: "檢查遊戲檔案", action: #selector(DiagnosticMenuActions.checkDefault), keyEquivalent: "")
+      let otherItem = NSMenuItem(title: "檢查其他資料夾…", action: #selector(DiagnosticMenuActions.checkOther), keyEquivalent: "")
+      defaultItem.target = actions
+      otherItem.target = actions
+      menu.addItem(defaultItem)
+      menu.addItem(otherItem)
+      defer { withExtendedLifetime(actions) {} }
+      menu.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    } label: {
+      HStack(spacing: 5) {
+        Image(systemName: "checkmark.shield")
+        Text("檢查遊戲檔案")
+        Image(systemName: "chevron.down")
+          .font(.system(size: 8, weight: .semibold))
+      }
+      .font(.system(size: 12, weight: .semibold))
+      .foregroundStyle(jade)
+      .padding(.horizontal, 11)
+      .padding(.vertical, 6)
+      .background(Capsule().fill(Color.white.opacity(0.75)))
+      .overlay(Capsule().stroke(jade.opacity(0.3), lineWidth: 1))
+      .opacity(disabled ? 0.6 : 1)
+    }
+    .buttonStyle(.plain)
+    .disabled(disabled)
+    .help("檢查目前的遊戲檔與備份，或選擇其他遊戲資料夾")
   }
 
   private var updateButton: some View {
@@ -721,15 +822,31 @@ struct ContentView: View {
 
   private var logPanel: some View {
     VStack(alignment: .leading, spacing: 8) {
-      HStack {
+      HStack(spacing: 14) {
         Text("執行日誌")
           .font(.system(size: 11, weight: .semibold))
           .tracking(1.5)
           .foregroundStyle(inkSoft)
         Spacer()
-        Text("僅連線檢查更新")
-          .font(.system(size: 11))
-          .foregroundStyle(inkSoft.opacity(0.8))
+        Button {
+          model.copyLog()
+        } label: {
+          Label("複製日誌", systemImage: "doc.on.doc")
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(ink)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.white.opacity(0.85))
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(
+              RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .stroke(ink.opacity(0.3), lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(model.lines.isEmpty)
+        .opacity(model.lines.isEmpty ? 0.55 : 1)
       }
 
       ScrollViewReader { proxy in
@@ -768,6 +885,27 @@ struct ContentView: View {
     }
   }
 
+}
+
+@MainActor
+private final class DiagnosticMenuActions: NSObject {
+  private let model: LauncherModel
+
+  init(model: LauncherModel) {
+    self.model = model
+  }
+
+  @objc func checkDefault() {
+    DispatchQueue.main.async { [model] in
+      model.run(.diagnose)
+    }
+  }
+
+  @objc func checkOther() {
+    DispatchQueue.main.async { [model] in
+      model.diagnoseOtherDirectory()
+    }
+  }
 }
 
 struct RestoreButtonStyle: ButtonStyle {

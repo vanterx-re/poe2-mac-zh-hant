@@ -40,6 +40,7 @@ print -r -- "$script_dir" >|"$support_dir/tool-root.txt"
 # 免得它們各自再被 macOS 擋一次／觸發 App Translocation。只處理下列明確路徑；失敗一律略過。
 for quarantined_file in \
   "$script_dir/啟動器.command" \
+  "$script_dir/檢查遊戲檔案.command" \
   "$node_path" \
   "$helper_path" \
   "$app_path"; do
