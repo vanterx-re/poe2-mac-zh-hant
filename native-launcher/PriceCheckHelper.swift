@@ -105,7 +105,7 @@ struct PriceCheckControls: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
           Text("開啟遊戲內查價")
             .font(.system(size: 14, weight: .semibold))
-          Text("目前僅支援手把模式")
+          Text("測試中")
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(jade)
             .padding(.horizontal, 7)
