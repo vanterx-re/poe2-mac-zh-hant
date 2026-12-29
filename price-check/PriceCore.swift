@@ -43,6 +43,8 @@ struct ParsedItem {
   var properties = ItemProperties()
   /// Only filled for identified uniques. `stats` stays empty for them.
   var uniqueStats: [StatLine] = []
+  /// Modifiers from socketed runes, kept apart from `stats` so they never feed the totals.
+  var runes: [StatLine] = []
   var sockets = 0
   var corrupted = false
   var unidentified = false
@@ -78,6 +80,8 @@ final class ItemDictionary {
   private var statIDs: [String: [String]] = [:]
   /// For each id, which numbers in the text are the rolled value. Others, like "每10點力量", are fixed.
   private var rolledSlots: [String: [Bool]] = [:]
+  /// Rune modifiers whose numbers never change, such as "每1力量+1護甲值".
+  private var fixedRunes: Set<String> = []
 
   init(url: URL) throws {
     let file = try JSONDecoder().decode(File.self, from: Data(contentsOf: url))
@@ -98,6 +102,7 @@ final class ItemDictionary {
     for entry in file.stats where entry.count == 2 {
       let key = Self.statKey(entry[1]).key
       statIDs[key, default: []].append(entry[0])
+      if entry[0].hasPrefix("rune."), !entry[1].contains("#") { fixedRunes.insert(entry[0]) }
       if entry[1].contains("#"), entry[1].contains(where: { $0.isASCII && $0.isNumber }) {
         let text = replace("\\[(?:[^\\]|]*\\|)?([^\\]]*)\\]", in: entry[1], with: "$1")
         var slots: [Bool] = []
@@ -157,12 +162,17 @@ final class ItemDictionary {
 
   private func matchStat(_ line: String, implicit: Bool, itemClass: String?, only kind: String? = nil) -> StatLine? {
     var (key, numbers) = Self.statParts(line)
-    var ids = statIDs[key]
+    // A rune worded "減少" may share its text with another group while its own entry says "增加".
+    let lookup = { (key: String) -> [String]? in
+      guard let found = self.statIDs[key] else { return nil }
+      return kind == "rune." && !found.contains { $0.hasPrefix("rune.") } ? nil : found
+    }
+    var ids = lookup(key)
     var sign = 1.0
     if ids == nil {
       // The trade site stores "減少25%能力值需求" as "增加#%能力值需求" with a negative value.
       for (a, b) in [("減少", "增加"), ("增加", "減少"), ("更少", "更多"), ("更多", "更少")] where key.contains(a) {
-        if let found = statIDs[key.replacingOccurrences(of: a, with: b)] {
+        if let found = lookup(key.replacingOccurrences(of: a, with: b)) {
           key = key.replacingOccurrences(of: a, with: b)
           ids = found
           sign = -1
@@ -195,6 +205,40 @@ final class ItemDictionary {
       let ends = (1...2).compactMap { Range(match.range(at: $0), in: text).flatMap { Double(text[$0]) } }
       return ends.count == 2 && ends[0] != ends[1]
     }
+  }
+
+  private static func isRune(_ line: String) -> Bool { line.hasSuffix("(rune)") || line.hasSuffix("(added rune)") }
+
+  /// Modifiers granted by socketed runes.
+  private func runeStats(_ sections: [[String]], itemClass: String?) -> [StatLine] {
+    var result: [StatLine] = []
+    for section in sections where section.contains(where: Self.isRune) {
+      // Runes have a section of their own, where a multi-line modifier may carry the tag on one line only.
+      let whole = !section.contains { $0.hasPrefix("{") || $0.hasSuffix("(enchant)") || $0.hasSuffix("(implicit)") }
+      let lines = section.filter { whole || Self.isRune($0) }.map {
+        replace("\\s*[—–-]\\s*(無法變動的值|Unscalable Value)", in: replace("\\s*\\((added )?rune\\)$", in: $0, with: ""), with: "")
+      }
+      var index = 0
+      while index < lines.count {
+        var found: StatLine?
+        var length = 1
+        for count in stride(from: min(4, lines.count - index), through: 1, by: -1) {
+          if let stat = matchStat(lines[index..<(index + count)].joined(separator: "\n"), implicit: false, itemClass: itemClass, only: "rune.") {
+            found = stat; length = count
+            break
+          }
+        }
+        index += length
+        guard var stat = found else { continue }
+        if stat.ids.contains(where: fixedRunes.contains) { stat.value = nil }
+        if let same = result.firstIndex(where: { $0.ids == stat.ids }) {
+          if let old = result[same].value, let new = stat.value { result[same].value = old + new; result[same].merged = true }
+        } else {
+          result.append(stat)
+        }
+      }
+    }
+    return result
   }
 
   /// Modifiers of a unique that can differ between copies, plus its granted skills.
@@ -399,12 +443,14 @@ final class ItemDictionary {
         item.sockets = line.filter { $0 == "S" }.count
       }
       item.uniqueStats = uniqueStats(Array(sections[((levelIndex ?? 0) + 1)...]), itemClass: item.itemClass)
+      item.runes = runeStats(Array(sections[((levelIndex ?? 0) + 1)...]), itemClass: item.itemClass)
     }
     if item.rarity == .rare || item.rarity == .magic {
       let levelIndex = sections.firstIndex { $0[0].range(of: "^(物品等級|Item Level|アイテムレベル)\\s*[:：]", options: .regularExpression) != nil }
       item.properties = Self.properties(Array(sections[1..<(levelIndex ?? sections.count)].joined()), corrupted: item.corrupted)
       let modSections = Array(sections[((levelIndex ?? 0) + 1)...])
       let advanced = modSections.joined().contains { $0.hasPrefix("{") }
+      item.runes = runeStats(modSections, itemClass: item.itemClass)
       // Runes and enchantments can be replaced, so they do not describe the item itself.
       let replaceable = { (line: String) in line.hasSuffix("(rune)") || line.hasSuffix("(enchant)") || line.hasSuffix("(added rune)") }
       // Without advanced descriptions, implicits sit in their own section before the other modifiers.
@@ -845,11 +891,18 @@ enum TradeQuery {
       conditions.append(Condition(id: stat.ids[0], label: shown, selected: false, stat: stat, bound: stat.value.map { ($0 * 100).rounded() / 100 },
                                   lowerIsBetter: StatRules.lowerIsBetter.contains(stat.stat)))
     }
+    conditions += item.runes.map { runeCondition($0, selected: false) }
     if item.sockets > 0 {
       conditions.append(Condition(id: "sockets", label: "插槽 \(item.sockets)", selected: false, property: "rune_sockets", bound: Double(item.sockets)))
     }
     conditions.append(Condition(id: "corrupted", label: item.corrupted ? "已汙染" : "未汙染", selected: false, misc: ("corrupted", item.corrupted)))
     return conditions
+  }
+
+  /// Runes have fixed values, so the limit is exact. A chosen rune is always required.
+  private static func runeCondition(_ stat: StatLine, selected: Bool) -> Condition {
+    Condition(id: stat.ids[0], label: label(stat, sources: []).replacingOccurrences(of: "\n", with: " ") + "（符文）",
+              selected: selected, pinned: true, stat: stat, bound: stat.value.map { ($0 * 100).rounded() / 100 })
   }
 
   private static func customUnique(_ item: ParsedItem, name: String, chosen: [Condition], conditions: [Condition]) -> Similar {
@@ -959,7 +1012,8 @@ enum TradeQuery {
   static let loosest = 2
 
   /// Finds items of the same kind. `looseness` 0 is the closest match; higher levels widen the search.
-  static func similar(_ item: ParsedItem, looseness: Int = 0) -> Similar? {
+  /// With `allowSlack` off, every selected condition must match; `slack` still says what could be allowed.
+  static func similar(_ item: ParsedItem, looseness: Int = 0, allowSlack: Bool = true) -> Similar? {
     guard !item.stats.isEmpty else { return nil }
     let category = item.itemClass.flatMap { categories[$0] }
     let gear = category.map { $0.hasPrefix("weapon.") || $0.hasPrefix("armour.") || $0.hasPrefix("accessory.") } ?? false
@@ -1050,7 +1104,7 @@ enum TradeQuery {
         required += best
         optional.removeAll { best.contains($0) }
       }
-      if looseness == Self.loosest {
+      if looseness == Self.loosest && allowSlack {
         optional = required + optional
         required = []
       }
@@ -1060,7 +1114,13 @@ enum TradeQuery {
     }
     guard !required.isEmpty || !optional.isEmpty || !equipment.isEmpty else { return nil }
 
-    var groups = requireAll(required, looseness: looseness)
+    // Only permanent, valuable rune effects narrow the automatic search. Effects already in DPS or defence never do.
+    let runes = item.runes.map { stat in
+      let covered = StatRules.weaponDamage.contains(stat.stat) || StatRules.armourDefence.contains(stat.stat)
+      return runeCondition(stat, selected: gear && !covered && StatRules.boundRunes.contains(stat.stat))
+    }
+    let keptRunes = runes.filter(\.selected)
+    var groups = requireAll(allowSlack ? required : required + optional, looseness: looseness) + requireAll(keptRunes)
 
     let count = optional.count
     let anchored = !required.isEmpty || !equipment.isEmpty
@@ -1068,7 +1128,7 @@ enum TradeQuery {
     let wider = min(strict, max(anchored ? 1 : 2, Int((Double(count) * 0.5).rounded(.up))))
     let widest = min(count, max(1, Int((Double(count) * 0.4).rounded(.up))))
     let needed = [strict, wider, widest][looseness]
-    if count > 0 {
+    if allowSlack, count > 0 {
       groups.append(["type": "count", "value": ["min": needed], "filters": optional.flatMap { stat in stat.ids.map { filter(stat, $0, looseness: looseness) } }])
     }
     if groups.isEmpty { groups = [["type": "and", "filters": [Any]()]] }
@@ -1076,8 +1136,10 @@ enum TradeQuery {
     if !equipment.isEmpty { filters["equipment_filters"] = ["filters": equipment] }
     query["filters"] = filters
 
-    let total = required.count + count
-    if total > 0 { notes.append("\(total) 項條件中至少 \(required.count + needed) 項") }
+    let total = required.count + keptRunes.count + count
+    if total > 0 {
+      notes.append(allowSlack ? "\(total) 項條件中至少 \(total - count + needed) 項" : "\(total) 項條件全部符合")
+    }
     notes.append("數值達 \(Int(ratio * 100))%")
     let used = required + optional
     let condition = { (stat: StatLine, on: Bool) in
@@ -1095,9 +1157,19 @@ enum TradeQuery {
       entry.pinned = true
       return entry
     }
-    let conditions = totals + pinned + optional.map { condition($0, true) } + skipped.map { condition($0, false) }
+    let conditions = totals + keptRunes + pinned + optional.map { condition($0, true) } + skipped.map { condition($0, false) }
+      + runes.filter { !$0.selected }
     return Similar(query: query, summary: (looseness > 0 ? "已放寬：" : "") + notes.joined(separator: "，"),
                    conditions: conditions, slack: count - needed, looseness: looseness)
+  }
+}
+
+/// The player's choice for allowing missing modifiers, kept across lookups and restarts.
+struct SlackPreference {
+  var defaults = UserDefaults.standard
+  var allowed: Bool {
+    get { defaults.object(forKey: "allowSlack") as? Bool ?? true }
+    nonmutating set { defaults.set(newValue, forKey: "allowSlack") }
   }
 }
 
@@ -1116,6 +1188,9 @@ enum StatRules {
   ]
   /// Costs, penalties and drawbacks, where a smaller trade value is the better roll.
   static let lowerIsBetter = set("3423694372,3639275092,752930724,388617051,3691641145,1692879867,2920970371,2590797182,227374493,1345835998,2267564181,2282052746,396200591,2905515354,3694078435,924253255")
+  /// Raven-Touched, a socket-bound effect that alone puts a high floor under a helmet's price.
+  /// Other bound effects turned up on listings worth only a few chaos.
+  static let boundRunes = set("3198163869")
   static let movement = "2250533757"
   static let weaponDamage = set("1509134228,1940865751,709508406,1037193709,3336890334,210067635")
   static let armourDefence = set("3484657501,53045048,4052037485,763210054,1062208444,124859000,4015621042,2451402625,3321629045,1999113824,3523867985")

@@ -100,6 +100,19 @@ for (const group of chineseStats.result) {
   if (group.id === 'sanctum') continue;
   for (const entry of group.entries) stats.push([entry.id, entry.text]);
 }
+// The Taiwanese list lacks some rune modifiers. Borrow the text of the same stat from another group.
+const englishStats = await getJson('https://www.pathofexile.com/api/trade2/data/stats');
+const english = new Map(englishStats.result.flatMap((group) => group.entries.map((entry) => [entry.id, entry.text])));
+const chinese = new Map(stats);
+const tail = (id) => id.slice(id.indexOf('.') + 1);
+const byText = new Map();
+for (const [id, text] of stats) {
+  if (english.has(id)) byText.set(`${tail(id)}|${english.get(id)}`, text);
+}
+for (const [id, text] of english) {
+  const known = byText.get(`${tail(id)}|${text}`);
+  if (id.startsWith('rune.') && !chinese.has(id) && known) stats.push([id, known]);
+}
 
 const seen = new Set();
 const names = [];
