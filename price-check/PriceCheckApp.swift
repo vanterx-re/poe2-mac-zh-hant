@@ -51,6 +51,11 @@ final class PriceModel: ObservableObject {
   @Published var page: URL?
   @Published var query = ""
   @Published var focusSearch = 0
+  @Published var conditions: [TradeQuery.Condition] = []
+  @Published var showAdvanced = false
+  @Published var allowSlack = false
+  private(set) var slack = 0
+  private var searched: (item: ParsedItem, looseness: Int)?
 
   let dictionary: ItemDictionary
   let client = PriceClient()
@@ -62,6 +67,36 @@ final class PriceModel: ObservableObject {
     generation += 1
     title = ""; subtitle = ""; price = nil; equivalent = nil; priceNote = nil; change = nil
     listTitle = nil; listNote = nil; rows = []; status = nil; loading = false; page = nil; query = ""
+    conditions = []; showAdvanced = false; searched = nil; slack = 0; allowSlack = false
+  }
+
+  func toggle(_ id: String) {
+    guard let index = conditions.firstIndex(where: { $0.id == id }) else { return }
+    conditions[index].selected.toggle()
+  }
+
+  /// Runs one search with the conditions the player picked.
+  func searchSelected() async {
+    guard !loading, let searched,
+          let search = TradeQuery.custom(searched.item, conditions: conditions, looseness: searched.looseness, slack: allowSlack ? slack : 0) else { return }
+    generation += 1
+    let current = generation
+    loading = true
+    status = nil
+    do {
+      let rates = await client.rates
+      let result = try await client.trade(search.query)
+      guard current == generation else { return }
+      price = nil; equivalent = nil; priceNote = nil
+      listTitle = "類似裝備最低價"
+      listNote = search.summary
+      present(result, rates: rates, reference: nil, isSimilar: true)
+      PriceLog.write("custom search, \(search.summary), price \(price ?? "-"), listings " + rows.map(\.left).joined(separator: " / "))
+    } catch {
+      guard current == generation else { return }
+      status = error.localizedDescription
+    }
+    loading = false
   }
 
   func select(_ name: ItemName) {
@@ -98,6 +133,7 @@ final class PriceModel: ObservableObject {
     var query: [String: Any]?
     var reference: Quote?
     var isSimilar = false
+    var automatic: TradeQuery.Similar?
     if let unique = item.unique {
       let known = dictionary.uniqueBases[unique.en] ?? []
       let base = item.base?.en ?? (known.count == 1 ? known[0] : nil)
@@ -123,6 +159,7 @@ final class PriceModel: ObservableObject {
       if let similar = TradeQuery.similar(item) {
         query = similar.query
         isSimilar = true
+        automatic = similar
         listTitle = "類似裝備最低價"
         listNote = similar.summary
       } else {
@@ -155,46 +192,14 @@ final class PriceModel: ObservableObject {
             break
           }
           guard current == generation else { return }
-          if found.listings.count > result.listings.count {
+          if found.listings.count > result.listings.count || result.listings.isEmpty {
             result = found
+            automatic = wider
             listNote = wider.summary
           }
         }
         guard current == generation else { return }
-        page = result.page
-        let listings = rates.sorted(result.listings)
-        let estimate = rates.estimate(listings)
-        let market = rates.market(listings)
-        var unit = market
-        if let reference, let value = reference.divine {
-          apply(reference, rates: rates, market: market)
-          unit = rates.unit(for: value, market: market)
-          if let market, market != unit, let estimate, rates.unit(for: estimate, market: market) == market {
-            // The reference is too small for the market's currency, so bridge the two.
-            equivalent = "≈ \(format(divine: value, rates: rates, unit: market))"
-            unit = market
-          }
-          if let estimate, listings.count >= 3, estimate > value * 3 || estimate * 3 < value {
-            listNote = "目前上架價約 \(format(divine: estimate, rates: rates, unit: unit))，與 poe.ninja 參考價差距較大"
-          }
-        } else if let estimate {
-          let chosen = rates.unit(for: estimate, market: market)
-          unit = chosen
-          if isSimilar {
-            price = "約 \(format(divine: estimate, rates: rates, unit: chosen))"
-            priceNote = "最低 \(min(5, listings.count)) 件的中位數 · 共 \(result.total >= 10000 ? "10000+" : "\(result.total)") 件上架"
-          }
-        }
-        rows = listings.prefix(6).map { listing in
-          var converted: String?
-          if let unit, listing.currency != unit, let value = rates.value(listing) {
-            converted = "≈ \(format(divine: value, rates: rates, unit: unit))"
-          }
-          return Row(id: listing.id, left: "\(number(listing.amount)) \(currencyName(listing.currency))",
-                     converted: converted, right: age(listing.indexed))
-        }
-        if rows.isEmpty { status = "目前沒有可直接購買的上架物品。" }
-        else { priceNote = priceNote ?? "共 \(result.total >= 10000 ? "10000+" : "\(result.total)") 件上架" }
+        present(result, rates: rates, reference: reference, isSimilar: isSimilar)
       } catch is CancellationError {
       } catch {
         guard current == generation else { return }
@@ -203,9 +208,52 @@ final class PriceModel: ObservableObject {
         problems.append(error.localizedDescription)
       }
     }
+    if let automatic {
+      searched = (item, automatic.looseness)
+      conditions = automatic.conditions
+      slack = automatic.slack
+      allowSlack = slack > 0
+    }
     if price == nil, rows.isEmpty, status == nil, problems.isEmpty { status = "查不到這個物品的價格。" }
     if !problems.isEmpty { status = problems.joined(separator: "\n") }
     loading = false
+  }
+
+  private func present(_ result: TradeResult, rates: Rates, reference: Quote?, isSimilar: Bool) {
+    page = result.page
+    let listings = rates.sorted(result.listings)
+    let estimate = rates.estimate(listings)
+    let market = rates.market(listings)
+    var unit = market
+    if let reference, let value = reference.divine {
+      apply(reference, rates: rates, market: market)
+      unit = rates.unit(for: value, market: market)
+      if let market, market != unit, let estimate, rates.unit(for: estimate, market: market) == market {
+        // The reference is too small for the market's currency, so bridge the two.
+        equivalent = "≈ \(format(divine: value, rates: rates, unit: market))"
+        unit = market
+      }
+      if let estimate, listings.count >= 3, estimate > value * 3 || estimate * 3 < value {
+        listNote = "目前上架價約 \(format(divine: estimate, rates: rates, unit: unit))，與 poe.ninja 參考價差距較大"
+      }
+    } else if let estimate {
+      let chosen = rates.unit(for: estimate, market: market)
+      unit = chosen
+      if isSimilar {
+        price = "約 \(format(divine: estimate, rates: rates, unit: chosen))"
+        priceNote = "最低 \(min(5, listings.count)) 件的中位數 · 共 \(result.total >= 10000 ? "10000+" : "\(result.total)") 件上架"
+      }
+    }
+    rows = listings.prefix(6).map { listing in
+      var converted: String?
+      if let unit, listing.currency != unit, let value = rates.value(listing) {
+        converted = "≈ \(format(divine: value, rates: rates, unit: unit))"
+      }
+      return Row(id: listing.id, left: "\(number(listing.amount)) \(currencyName(listing.currency))",
+                 converted: converted, right: age(listing.indexed))
+    }
+    if rows.isEmpty { status = "目前沒有可直接購買的上架物品。" }
+    else { priceNote = priceNote ?? "共 \(result.total >= 10000 ? "10000+" : "\(result.total)") 件上架" }
   }
 
   private func apply(_ quote: Quote, rates: Rates, market: String? = nil, own: String? = nil) {
@@ -366,6 +414,7 @@ struct PriceView: View {
         }
       }
     }
+    if !model.conditions.isEmpty { advanced }
     if model.loading {
       HStack(spacing: 8) {
         ProgressView().controlSize(.small)
@@ -375,16 +424,124 @@ struct PriceView: View {
     if let status = model.status {
       Text(status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
-    if let page = model.page {
-      Button("在瀏覽器開啟官方市集") { NSWorkspace.shared.open(page) }
-        .controlSize(.small)
+    if model.page != nil || !model.conditions.isEmpty {
+      HStack(spacing: 8) {
+        if let page = model.page {
+          control("在瀏覽器開啟官方市集") { NSWorkspace.shared.open(page) }
+        }
+        if !model.conditions.isEmpty {
+          Spacer()
+          control(model.showAdvanced ? "收合進階" : "進階", icon: model.showAdvanced ? "chevron.up" : "chevron.down") {
+            model.showAdvanced.toggle()
+          }
+        }
+      }
+    }
+  }
+
+  private func control(_ title: String, icon: String? = nil, prominent: Bool = false, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        Text(title)
+        if let icon { Image(systemName: icon).font(.system(size: 9, weight: .bold)) }
+      }
+      .font(.system(size: 12, weight: prominent ? .semibold : .regular))
+      .foregroundStyle(prominent ? Color.black : Color.primary)
+      .padding(.horizontal, 9)
+      .padding(.vertical, 4)
+      .background(RoundedRectangle(cornerRadius: 6).fill(prominent ? gold : Color.white.opacity(0.12)))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .focusable(false)
+  }
+
+  @ViewBuilder private var advanced: some View {
+    if model.showAdvanced {
+      let count = model.conditions.filter(\.selected).count
+      Divider()
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          Text("勾選搜尋條件").font(.system(size: 12, weight: .medium))
+          Spacer()
+          Text("需用滑鼠操作").font(.system(size: 11))
+        }
+        .foregroundStyle(.secondary)
+        // Leave room for the results above so the panel fits on the screen.
+        let room = min(230, max(110, (NSScreen.main?.visibleFrame.height ?? 800) - 480))
+        if CGFloat(model.conditions.count) * 23 > room {
+          ScrollView { conditionList.padding(.trailing, 8) }.frame(height: room)
+        } else {
+          conditionList
+        }
+        if model.slack > 0 {
+          Button { model.allowSlack.toggle() } label: {
+            HStack(spacing: 7) {
+              checkbox(model.allowSlack)
+              Text("允許少符合 \(model.slack) 項詞綴").foregroundStyle(.secondary)
+              Spacer()
+            }
+            .font(.system(size: 12))
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .focusable(false)
+        }
+        control("用所選 \(count) 項條件搜尋", prominent: true) { Task { await model.searchSelected() } }
+          .disabled(count == 0 || model.loading)
+          .opacity(count == 0 || model.loading ? 0.45 : 1)
+      }
+    }
+  }
+
+  private func checkbox(_ on: Bool) -> some View {
+    Image(systemName: on ? "checkmark.square.fill" : "square").foregroundStyle(on ? gold : Color.secondary)
+  }
+
+  private var conditionList: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      ForEach(model.conditions) { condition in
+        Button { model.toggle(condition.id) } label: {
+          HStack(alignment: .firstTextBaseline, spacing: 7) {
+            checkbox(condition.selected)
+            Text(condition.label)
+              .foregroundStyle(condition.selected ? Color.primary : Color.secondary)
+              .lineLimit(2)
+              .multilineTextAlignment(.leading)
+              .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if let bound = condition.bound {
+              Text("\(condition.isMaximum ? "≤" : "≥") \(bound.formatted(.number.precision(.fractionLength(0...1))))")
+                .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+            }
+          }
+          .font(.system(size: 12))
+          .padding(.vertical, 3)
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusable(false)
+        .accessibilityAddTraits(condition.selected ? .isSelected : [])
+      }
     }
   }
 }
 
+/// Lets the first click reach the controls while the game keeps keyboard focus.
+private final class PriceHostingView: NSHostingView<PriceView> {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 private final class PricePanel: NSPanel {
   var onCancel: (() -> Void)?
-  override var canBecomeKey: Bool { true }
+  /// Only the search field may take keyboard focus from the game.
+  var wantsKey = false
+  override var canBecomeKey: Bool { wantsKey }
+
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .leftMouseDown, event.locationInWindow.y > frame.height - 50, event.locationInWindow.x < frame.width - 45 { wantsKey = true }
+    super.sendEvent(event)
+  }
   override var canBecomeMain: Bool { false }
   override func cancelOperation(_ sender: Any?) { onCancel?() }
 }
@@ -655,7 +812,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     panel.delegate = self
     panel.onCancel = { [weak self] in self?.hide() }
-    hosting = NSHostingView(rootView: PriceView(
+    hosting = PriceHostingView(rootView: PriceView(
       model: model,
       close: { [weak self] in self?.hide() },
       layout: { [weak self] in DispatchQueue.main.async { self?.fitPanel() } }))
@@ -690,7 +847,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     hideTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, self.panel.isVisible else { return }
-        if self.panel.isKeyWindow || self.model.loading || self.panel.frame.contains(NSEvent.mouseLocation) {
+        if self.panel.isKeyWindow || self.model.loading || self.model.showAdvanced || self.panel.frame.contains(NSEvent.mouseLocation) {
           self.scheduleHide()
         } else {
           self.hide()
@@ -700,6 +857,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   }
 
   private func focusSearch() {
+    panel.wantsKey = true
     panel.makeKeyAndOrderFront(nil)
     model.focusSearch += 1
     updateEscape()
@@ -714,12 +872,13 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   func hide() {
     hideTimer?.invalidate()
     panel.orderOut(nil)
+    panel.wantsKey = false
     model.reset()
     updateEscape()
   }
 
   func windowDidBecomeKey(_ notification: Notification) { updateEscape() }
-  func windowDidResignKey(_ notification: Notification) { updateEscape() }
+  func windowDidResignKey(_ notification: Notification) { panel.wantsKey = false; updateEscape() }
 
   // MARK: Demo
 

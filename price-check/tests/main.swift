@@ -209,6 +209,33 @@ check("enchantment header skipped", enchanted?.stats.map(\.value) == [80])
 check("skill level kept exact", json(gear("十字弓", "+5全部投射物技能等級\n增加90%攻擊元素傷害").flatMap { TradeQuery.similar($0) }).contains("\"min\":5}"))
 check("looser searches exist", (0...TradeQuery.loosest).allSatisfy { level in boots.flatMap { TradeQuery.similar($0, looseness: level) } != nil })
 
+// MARK: Chosen conditions
+
+let choices = boots.flatMap { TradeQuery.similar($0) }?.conditions ?? []
+check("automatic conditions pre-checked", choices.filter(\.selected).count == 6 && choices.first?.property == "ev")
+check("skipped modifier offered unchecked", choices.filter { !$0.selected }.map(\.label) == ["增加76%閃避值", "+36%冰冷抗性"])
+check("condition ids unique", [rareBow, ring, boots].allSatisfy { item in
+  let ids = item.flatMap { TradeQuery.similar($0) }?.conditions.map(\.id) ?? []
+  return !ids.isEmpty && Set(ids).count == ids.count
+})
+check("combined total labelled", ring.flatMap { TradeQuery.similar($0) }?.conditions.contains { $0.label == "元素抗性總和 60" && $0.selected } == true)
+check("merged modifier labelled", rareBow.flatMap { TradeQuery.similar($0) }?.conditions.contains { $0.label == "增加61%物理傷害（合計 198）" } == true)
+check("unused DPS offered", gear("十字弓", "物理傷害: 29 到 101\n每秒攻擊次數: 1.65\n--------\n物品等級: 80\n--------\n+5全部投射物技能等級")
+  .flatMap { TradeQuery.similar($0) }?.conditions.first.map { $0.property == "pdps" && !$0.selected } == true)
+let picked = choices.map { choice -> TradeQuery.Condition in
+  var choice = choice
+  choice.selected = choice.property == "ev" || choice.stat?.stat == "3261801346"
+  return choice
+}
+let custom = boots.flatMap { TradeQuery.custom($0, conditions: picked, looseness: 0) }
+check("custom search uses only chosen conditions", json(custom).contains("\"ev\"") && json(custom).contains("3261801346")
+  && !json(custom).contains("pseudo") && json(custom).contains("armour.boots") && json(custom).contains("\"and\""))
+let unchanged = boots.flatMap { TradeQuery.similar($0) }.flatMap { auto in
+  TradeQuery.custom(boots!, conditions: auto.conditions, looseness: auto.looseness, slack: auto.slack).map { json($0) == json(auto) }
+}
+check("unchanged selection repeats the automatic search", unchanged == true)
+check("custom search needs a condition", boots.flatMap { TradeQuery.custom($0, conditions: [], looseness: 0) } == nil)
+
 // MARK: Currency
 
 let rates = Rates(divine: ["exalted": 1 / 372.8, "chaos": 1 / 16.4])

@@ -14,6 +14,7 @@ struct StatLine: Hashable {
   let text: String
   let ids: [String]
   var value: Double?
+  var merged = false
   var implicit = false
   /// 1 is the best tier. Only known with advanced descriptions.
   var tier: Int?
@@ -321,7 +322,7 @@ final class ItemDictionary {
           stat.tier = tier
           if let same = item.stats.firstIndex(where: { $0.ids == stat.ids }) {
             // Two modifiers with the same stat are added together on the trade site.
-            if let old = item.stats[same].value, let new = stat.value { item.stats[same].value = old + new }
+            if let old = item.stats[same].value, let new = stat.value { item.stats[same].value = old + new; item.stats[same].merged = true }
             if let tier { item.stats[same].tier = min(tier, item.stats[same].tier ?? tier) }
           } else {
             item.stats.append(stat)
@@ -622,6 +623,107 @@ enum TradeQuery {
   struct Similar {
     let query: [String: Any]
     let summary: String
+    var conditions: [Condition] = []
+    /// How many of the selected modifiers may be missing.
+    var slack = 0
+    var looseness = 0
+  }
+
+  /// One search condition the player can turn on or off.
+  struct Condition: Identifiable {
+    let id: String
+    let label: String
+    var selected: Bool
+    /// True when the automatic search insisted on this condition.
+    var pinned = false
+    /// Either an equipment total such as "dps" or a modifier.
+    var property: String?
+    var stat: StatLine?
+    var bound: Double?
+    var isMaximum: Bool { (stat?.value ?? 0) < 0 }
+  }
+
+  private static let ratios = [0.9, 0.85, 0.8]
+
+  private static func bound(_ stat: StatLine, looseness: Int) -> Double? {
+    guard let value = stat.value else { return nil }
+    // One skill level less is a different item.
+    if StatRules.skillLevels.contains(stat.stat) { return looseness == 0 ? value : max(1, value - 1) }
+    return (value * ratios[looseness] * 10).rounded() / 10
+  }
+
+  private static func filter(_ stat: StatLine, _ id: String, looseness: Int) -> [String: Any] {
+    guard let value = stat.value, let bound = bound(stat, looseness: looseness) else { return ["id": id] }
+    return ["id": id, "value": value < 0 ? ["max": bound] : ["min": bound]]
+  }
+
+  private static func requireAll(_ stats: [StatLine], looseness: Int) -> [[String: Any]] {
+    var groups: [[String: Any]] = []
+    var all: [[String: Any]] = []
+    for stat in stats {
+      let options = stat.ids.map { filter(stat, $0, looseness: looseness) }
+      if options.count == 1 { all += options } else { groups.append(["type": "count", "value": ["min": 1], "filters": options]) }
+    }
+    if !all.isEmpty { groups.insert(["type": "and", "filters": all], at: 0) }
+    return groups
+  }
+
+  /// The item's kind and rarity, without any conditions.
+  private static func kind(_ item: ParsedItem) -> [String: Any]? {
+    var typeFilters: [String: Any] = ["rarity": ["option": item.rarity == .magic ? "magic" : "rare"]]
+    var query: [String: Any] = ["status": status]
+    if let category = item.itemClass.flatMap({ categories[$0] }) {
+      typeFilters["category"] = ["option": category]
+    } else if let base = item.base {
+      query["type"] = base.en
+    } else {
+      return nil
+    }
+    query["filters"] = ["type_filters": ["filters": typeFilters]] as [String: Any]
+    return query
+  }
+
+  /// A search with the selected conditions. Up to `slack` of the unpinned modifiers may be missing.
+  static func custom(_ item: ParsedItem, conditions: [Condition], looseness: Int, slack: Int = 0) -> Similar? {
+    let chosen = conditions.filter(\.selected)
+    guard !chosen.isEmpty, var query = kind(item), var filters = query["filters"] as? [String: Any] else { return nil }
+    let loose = chosen.filter { !$0.pinned }.compactMap(\.stat)
+    let missing = min(slack, max(0, loose.count - 1))
+    var groups = requireAll(chosen.filter { missing == 0 || $0.pinned }.compactMap(\.stat), looseness: looseness)
+    if missing > 0 {
+      groups.append(["type": "count", "value": ["min": loose.count - missing],
+                     "filters": loose.flatMap { stat in stat.ids.map { filter(stat, $0, looseness: looseness) } }])
+    }
+    if groups.isEmpty { groups = [["type": "and", "filters": [Any]()]] }
+    query["stats"] = groups
+    var equipment: [String: Any] = [:]
+    for condition in chosen {
+      if let key = condition.property, let bound = condition.bound { equipment[key] = ["min": bound] }
+    }
+    if !equipment.isEmpty { filters["equipment_filters"] = ["filters": equipment] }
+    query["filters"] = filters
+    return Similar(query: query, summary: "自選 \(chosen.count) 項條件" + (missing > 0 ? "中至少 \(chosen.count - missing) 項" : "全部符合") + "，數值達 \(Int(ratios[looseness] * 100))%",
+                   conditions: conditions, slack: missing, looseness: looseness)
+  }
+
+  /// The single modifier behind a total, when the total adds nothing to it.
+  /// Combined resistance is kept apart because it matches any element.
+  private static func sameAsTotal(_ stat: StatLine, _ sources: [StatLine]) -> StatLine? {
+    guard sources.count == 1, sources[0].value == stat.value, stat.stat != "pseudo_total_elemental_resistance" else { return nil }
+    return sources[0]
+  }
+
+  /// The modifier as the player reads it, without roll ranges.
+  private static func label(_ stat: StatLine, sources: [StatLine]) -> String {
+    if let same = sameAsTotal(stat, sources) { return label(same, sources: []) }
+    if let name = StatRules.totalNames[stat.stat], let value = stat.value {
+      return "\(name) \(value.formatted(.number.precision(.fractionLength(0...1))))"
+    }
+    var text = replace("\\[(?:[^\\]|]*\\|)?([^\\]]*)\\]", in: stat.text, with: "$1")
+    text = replace("\\(-?[\\d.]+\\s*[-–—]\\s*-?[\\d.]+\\)", in: text, with: "")
+    text = replace("\\s*\\((implicit|crafted|fractured|desecrated)\\)$|\\s*[—–-]\\s*(無法變動的值|Unscalable Value)$", in: text, with: "")
+    if stat.merged, let value = stat.value { text += "（合計 \(abs(value).formatted(.number.precision(.fractionLength(0...1))))）" }
+    return stat.implicit ? "\(text)（固定）" : text
   }
 
   static let loosest = 2
@@ -631,23 +733,15 @@ enum TradeQuery {
     guard !item.stats.isEmpty else { return nil }
     let category = item.itemClass.flatMap { categories[$0] }
     let gear = category.map { $0.hasPrefix("weapon.") || $0.hasPrefix("armour.") || $0.hasPrefix("accessory.") } ?? false
-    let ratio = [0.9, 0.85, 0.8][looseness]
-
-    var typeFilters: [String: Any] = ["rarity": ["option": item.rarity == .magic ? "magic" : "rare"]]
-    var query: [String: Any] = ["status": status]
-    if let category {
-      typeFilters["category"] = ["option": category]
-    } else if let base = item.base {
-      query["type"] = base.en
-    } else {
-      return nil
-    }
-    var filters: [String: Any] = ["type_filters": ["filters": typeFilters]]
+    let ratio = ratios[looseness]
+    guard var query = kind(item), var filters = query["filters"] as? [String: Any] else { return nil }
 
     var required: [StatLine] = []
     var optional: [StatLine] = []
     var equipment: [String: Any] = [:]
     var notes: [String] = []
+    var totals: [Condition] = []
+    var sources: [String: [StatLine]] = [:]
 
     if gear {
       let explicit = item.stats.filter { !$0.implicit }
@@ -655,33 +749,38 @@ enum TradeQuery {
       let total = { (group: [String: Double]) in item.stats.reduce(0.0) { $0 + ($1.value ?? 0) * (group[$1.stat] ?? 0) } }
       let used = { (group: [String: Double]) in has(Set(group.keys)) }
       var covered = Set<String>()
-      let pseudo = { (id: String, value: Double, from: Set<String>) in
-        StatLine(text: id, ids: ["pseudo.pseudo_\(id)"], value: value,
+      let pseudo = { (id: String, value: Double, from: Set<String>) -> StatLine in
+        sources["pseudo_\(id)"] = item.stats.filter { from.contains($0.stat) }
+        return StatLine(text: id, ids: ["pseudo.pseudo_\(id)"], value: value,
                  tier: explicit.filter { from.contains($0.stat) }.compactMap(\.tier).min())
       }
-      let limit = { (key: String, value: Double, label: String) in
-        let bound = (value * ratio).rounded(.down)
+      let limit = { (key: String, value: Double, label: String, on: Bool, room: Double) in
+        let bound = (value * room * ratio).rounded(.down)
+        totals.append(Condition(id: key, label: "\(label) \(Int(value.rounded()))", selected: on, property: key, bound: bound))
+        guard on else { return }
         equipment[key] = ["min": bound]
         notes.append("\(label) ≥ \(Int(bound))")
       }
 
       // Weapons and armour are priced by their totals, so the modifiers behind those totals are folded in.
       let props = item.properties
-      if category!.hasPrefix("weapon."), props.physicalDPS + props.elementalDPS > 0, has(StatRules.weaponDamage) {
-        covered.formUnion(StatRules.weaponDamage)
-        let dps = props.physicalDPS + props.elementalDPS
+      let dps = props.physicalDPS + props.elementalDPS
+      if category!.hasPrefix("weapon."), dps > 0 {
+        let on = has(StatRules.weaponDamage)
+        if on { covered.formUnion(StatRules.weaponDamage) }
         if props.elementalDPS == 0 {
-          limit("pdps", dps, "物理 DPS")
+          limit("pdps", dps, "物理 DPS", on, 1)
         } else {
-          limit("dps", dps, "DPS")
-          if props.elementalDPS / dps >= 0.4 { limit("edps", props.elementalDPS, "元素 DPS") }
+          limit("dps", dps, "DPS", on, 1)
+          limit("edps", props.elementalDPS, "元素 DPS", on && props.elementalDPS / dps >= 0.4, 1)
         }
       }
-      if category!.hasPrefix("armour."), !props.defences.isEmpty, has(StatRules.armourDefence) {
-        covered.formUnion(StatRules.armourDefence)
+      if category!.hasPrefix("armour."), !props.defences.isEmpty {
+        let on = has(StatRules.armourDefence)
+        if on { covered.formUnion(StatRules.armourDefence) }
         // Runes add to the shown defence, so allow a little more room.
         for (key, label) in [("ar", "護甲"), ("ev", "閃避"), ("es", "能量護盾")] {
-          if let value = props.defences[key] { limit(key, value * 0.95, label) }
+          if let value = props.defences[key] { limit(key, value, label, on, 0.95) }
         }
       }
 
@@ -731,20 +830,7 @@ enum TradeQuery {
     }
     guard !required.isEmpty || !optional.isEmpty || !equipment.isEmpty else { return nil }
 
-    let filter = { (stat: StatLine, id: String) -> [String: Any] in
-      guard let value = stat.value else { return ["id": id] }
-      var bound = (value * ratio * 10).rounded() / 10
-      // One skill level less is a different item.
-      if StatRules.skillLevels.contains(stat.stat) { bound = looseness == 0 ? value : max(1, value - 1) }
-      return ["id": id, "value": value < 0 ? ["max": bound] : ["min": bound]]
-    }
-    var groups: [[String: Any]] = []
-    var all: [[String: Any]] = []
-    for stat in required {
-      let options = stat.ids.map { filter(stat, $0) }
-      if options.count == 1 { all += options } else { groups.append(["type": "count", "value": ["min": 1], "filters": options]) }
-    }
-    if !all.isEmpty { groups.insert(["type": "and", "filters": all], at: 0) }
+    var groups = requireAll(required, looseness: looseness)
 
     let count = optional.count
     let anchored = !required.isEmpty || !equipment.isEmpty
@@ -753,17 +839,35 @@ enum TradeQuery {
     let widest = min(count, max(1, Int((Double(count) * 0.4).rounded(.up))))
     let needed = [strict, wider, widest][looseness]
     if count > 0 {
-      groups.append(["type": "count", "value": ["min": needed], "filters": optional.flatMap { stat in stat.ids.map { filter(stat, $0) } }])
+      groups.append(["type": "count", "value": ["min": needed], "filters": optional.flatMap { stat in stat.ids.map { filter(stat, $0, looseness: looseness) } }])
     }
     if groups.isEmpty { groups = [["type": "and", "filters": [Any]()]] }
     query["stats"] = groups
     if !equipment.isEmpty { filters["equipment_filters"] = ["filters": equipment] }
     query["filters"] = filters
 
-    let conditions = required.count + count
-    if conditions > 0 { notes.append("\(conditions) 項條件中至少 \(required.count + needed) 項") }
+    let total = required.count + count
+    if total > 0 { notes.append("\(total) 項條件中至少 \(required.count + needed) 項") }
     notes.append("數值達 \(Int(ratio * 100))%")
-    return Similar(query: query, summary: (looseness > 0 ? "已放寬：" : "") + notes.joined(separator: "，"))
+    let used = required + optional
+    let condition = { (stat: StatLine, on: Bool) in
+      Condition(id: stat.ids[0], label: label(stat, sources: sources[stat.stat] ?? []), selected: on,
+                stat: stat, bound: bound(stat, looseness: looseness))
+    }
+    // Modifiers shown through a one-to-one total are not listed twice.
+    let shown = used.flatMap { stat -> [StatLine] in
+      guard let from = sources[stat.stat] else { return [stat] }
+      return sameAsTotal(stat, from).map { [$0] } ?? []
+    }
+    let skipped = item.stats.filter { stat in !shown.contains { $0.ids == stat.ids } }
+    let pinned = required.map { stat -> Condition in
+      var entry = condition(stat, true)
+      entry.pinned = true
+      return entry
+    }
+    let conditions = totals + pinned + optional.map { condition($0, true) } + skipped.map { condition($0, false) }
+    return Similar(query: query, summary: (looseness > 0 ? "已放寬：" : "") + notes.joined(separator: "，"),
+                   conditions: conditions, slack: count - needed, looseness: looseness)
   }
 }
 
@@ -775,6 +879,11 @@ enum StatRules {
 
   private static func set(_ list: String) -> Set<String> { Set(list.split(separator: ",").map(String.init)) }
 
+  static let totalNames = [
+    "pseudo_total_elemental_resistance": "元素抗性總和", "pseudo_total_life": "最大生命總和",
+    "pseudo_total_mana": "最大魔力總和", "pseudo_total_chaos_resistance": "混沌抗性總和",
+    "pseudo_increased_movement_speed": "移動速度總和",
+  ]
   static let movement = "2250533757"
   static let weaponDamage = set("1509134228,1940865751,709508406,1037193709,3336890334,210067635")
   static let armourDefence = set("3484657501,53045048,4052037485,763210054,1062208444,124859000,4015621042,2451402625,3321629045,1999113824,3523867985")
