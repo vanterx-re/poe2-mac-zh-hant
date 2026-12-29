@@ -33,6 +33,7 @@ final class PriceModel: ObservableObject {
   struct Row: Identifiable {
     let id: String
     let left: String
+    var converted: String?
     let right: String
   }
 
@@ -43,12 +44,19 @@ final class PriceModel: ObservableObject {
   @Published var priceNote: String?
   @Published var change: Double?
   @Published var listTitle: String?
+  @Published var listNote: String?
   @Published var rows: [Row] = []
   @Published var status: String?
   @Published var loading = false
   @Published var page: URL?
   @Published var query = ""
   @Published var focusSearch = 0
+  @Published var conditions: [TradeQuery.Condition] = []
+  @Published var showAdvanced = false
+  private var wantsAdvanced = false
+  @Published var allowSlack = false
+  private(set) var slack = 0
+  private var searched: (item: ParsedItem, looseness: Int)?
 
   let dictionary: ItemDictionary
   let client = PriceClient()
@@ -59,7 +67,49 @@ final class PriceModel: ObservableObject {
   func reset() {
     generation += 1
     title = ""; subtitle = ""; price = nil; equivalent = nil; priceNote = nil; change = nil
-    listTitle = nil; rows = []; status = nil; loading = false; page = nil; query = ""
+    listTitle = nil; listNote = nil; rows = []; status = nil; loading = false; page = nil; query = ""
+    conditions = []; showAdvanced = false; wantsAdvanced = false; searched = nil; slack = 0; allowSlack = false
+  }
+
+  /// Opens the advanced section now, or once the running lookup has produced it.
+  func openAdvanced() -> String {
+    if !conditions.isEmpty { showAdvanced = true; return "opened" }
+    if loading { wantsAdvanced = true; return "waiting for lookup" }
+    return "no advanced section"
+  }
+
+  func toggle(_ id: String) {
+    guard let index = conditions.firstIndex(where: { $0.id == id }) else { return }
+    conditions[index].selected.toggle()
+  }
+
+  func edit(_ id: String, _ text: String) {
+    guard let index = conditions.firstIndex(where: { $0.id == id }) else { return }
+    conditions[index].edit(text)
+  }
+
+  /// Runs one search with the conditions the player picked.
+  func searchSelected() async {
+    guard !loading, let searched,
+          let search = TradeQuery.custom(searched.item, conditions: conditions, looseness: searched.looseness, slack: allowSlack ? slack : 0) else { return }
+    generation += 1
+    let current = generation
+    loading = true
+    status = nil
+    do {
+      let rates = await client.rates
+      let result = try await client.trade(search.query)
+      guard current == generation else { return }
+      price = nil; equivalent = nil; priceNote = nil; change = nil
+      listTitle = searched.item.unique == nil ? "類似裝備最低價" : "符合條件的最低價"
+      listNote = search.summary
+      present(result, rates: rates, reference: nil, isSimilar: true)
+      PriceLog.write("custom search, \(search.summary), price \(price ?? "-"), listings " + rows.map(\.left).joined(separator: " / "))
+    } catch {
+      guard current == generation else { return }
+      status = error.localizedDescription
+    }
+    loading = false
   }
 
   func select(_ name: ItemName) {
@@ -91,22 +141,25 @@ final class PriceModel: ObservableObject {
     }
     guard current == generation else { return }
 
+    let rates = await client.rates
+    guard current == generation else { return }
     var query: [String: Any]?
+    var reference: Quote?
+    var isSimilar = false
+    var automatic: TradeQuery.Similar?
     if let unique = item.unique {
       let known = dictionary.uniqueBases[unique.en] ?? []
       let base = item.base?.en ?? (known.count == 1 ? known[0] : nil)
-      if let quote = await client.quote(unique: unique.en, base: base, corrupted: item.corrupted) {
-        await apply(quote)
-      }
+      reference = await client.quote(unique: unique.en, base: base, corrupted: item.corrupted)
+      guard current == generation else { return }
+      if let reference { apply(reference, rates: rates) }
       query = TradeQuery.named(unique.en, base: base)
       listTitle = "目前上架最低價"
     } else if item.rarity == .unique, let base = item.base {
       let quotes = await client.uniqueQuotes(base: base.en)
       let chinese = Dictionary(dictionary.names.filter(\.isUnique).map { ($0.en, $0.zh) }, uniquingKeysWith: { a, _ in a })
-      var found: [Row] = []
-      for (index, entry) in quotes.prefix(8).enumerated() {
-        found.append(Row(id: "\(index)", left: chinese[entry.name] ?? entry.name,
-                         right: await format(divine: entry.quote.divine)))
+      let found = quotes.prefix(8).enumerated().map { index, entry in
+        Row(id: "\(index)", left: chinese[entry.name] ?? entry.name, right: format(divine: entry.quote.divine, rates: rates))
       }
       guard current == generation else { return }
       listTitle = "未鑑定，這個基底可能是"
@@ -118,13 +171,17 @@ final class PriceModel: ObservableObject {
     } else if item.rarity == .rare || (item.rarity == .magic && !item.stats.isEmpty) {
       if let similar = TradeQuery.similar(item) {
         query = similar.query
-        listTitle = "類似裝備最低價（\(item.stats.count) 條詞綴中至少 \(similar.required) 條達八成）"
+        isSimilar = true
+        automatic = similar
+        listTitle = "類似裝備最低價"
+        listNote = similar.summary
       } else {
         status = "讀不到可搜尋的詞綴。稀有裝備的價格由詞綴決定，無法只用名稱查價。"
       }
     } else if let base = item.base {
       if let quote = await client.quote(currency: base.en) {
-        await apply(quote, isDivine: base.en == "Divine Orb")
+        guard current == generation else { return }
+        apply(quote, rates: rates, own: base.en)
       } else {
         query = TradeQuery.named(nil, base: base.en)
         let gem = item.itemClass == "Skill Gems" || item.itemClass == "Support Gems"
@@ -136,52 +193,119 @@ final class PriceModel: ObservableObject {
     if let query {
       do {
         var result = try await client.trade(query)
-        if result.listings.isEmpty, !item.unidentified, let wider = TradeQuery.similar(item, relaxed: true) {
-          result = try await client.trade(wider.query)
+        var level = 0
+        // Widen the search while too few listings are found to judge a price.
+        while isSimilar, result.listings.count < 3, level < TradeQuery.loosest {
+          level += 1
           guard current == generation else { return }
-          listTitle = "類似裝備最低價（\(item.stats.count) 條詞綴中至少 \(wider.required) 條達八成）"
+          guard let wider = TradeQuery.similar(item, looseness: level) else { break }
+          let found: TradeResult
+          do { found = try await client.trade(wider.query) } catch {
+            if result.listings.isEmpty { throw error }
+            break
+          }
+          guard current == generation else { return }
+          if found.listings.count > result.listings.count || result.listings.isEmpty {
+            result = found
+            automatic = wider
+            listNote = wider.summary
+          }
         }
         guard current == generation else { return }
-        page = result.page
-        rows = result.listings.prefix(6).map { listing in
-          Row(id: listing.id, left: "\(number(listing.amount)) \(currencyName(listing.currency))", right: age(listing.indexed))
-        }
-        if rows.isEmpty { status = "目前沒有可直接購買的上架物品。" }
-        else { priceNote = priceNote ?? "共 \(result.total >= 10000 ? "10000+" : "\(result.total)") 件上架" }
+        present(result, rates: rates, reference: reference, isSimilar: isSimilar)
       } catch is CancellationError {
       } catch {
         guard current == generation else { return }
         listTitle = nil
+        listNote = nil
         problems.append(error.localizedDescription)
       }
+    }
+    let uniqueConditions = TradeQuery.uniqueConditions(item)
+    if !uniqueConditions.isEmpty {
+      searched = (item, 0)
+      conditions = uniqueConditions
+      showAdvanced = wantsAdvanced
+      if showAdvanced { PriceLog.write("advanced section opened after lookup") }
+    }
+    if let automatic {
+      searched = (item, automatic.looseness)
+      conditions = automatic.conditions
+      slack = automatic.slack
+      allowSlack = slack > 0
+      showAdvanced = wantsAdvanced && !conditions.isEmpty
+      if showAdvanced { PriceLog.write("advanced section opened after lookup") }
     }
     if price == nil, rows.isEmpty, status == nil, problems.isEmpty { status = "查不到這個物品的價格。" }
     if !problems.isEmpty { status = problems.joined(separator: "\n") }
     loading = false
   }
 
-  private func apply(_ quote: Quote, isDivine: Bool = false) async {
+  private func present(_ result: TradeResult, rates: Rates, reference: Quote?, isSimilar: Bool) {
+    page = result.page
+    let listings = rates.sorted(result.listings)
+    let estimate = rates.estimate(listings)
+    let market = rates.market(listings)
+    var unit = market
+    if let reference, let value = reference.divine {
+      apply(reference, rates: rates, market: market)
+      unit = rates.unit(for: value, market: market)
+      if let market, market != unit, let estimate, rates.unit(for: estimate, market: market) == market {
+        // The reference is too small for the market's currency, so bridge the two.
+        equivalent = "≈ \(format(divine: value, rates: rates, unit: market))"
+        unit = market
+      }
+      if let estimate, listings.count >= 3, estimate > value * 3 || estimate * 3 < value {
+        listNote = "目前上架價約 \(format(divine: estimate, rates: rates, unit: unit))，與 poe.ninja 參考價差距較大"
+      }
+    } else if let estimate {
+      let chosen = rates.unit(for: estimate, market: market)
+      unit = chosen
+      if isSimilar {
+        price = "約 \(format(divine: estimate, rates: rates, unit: chosen))"
+        priceNote = "最低 \(min(5, listings.count)) 件的中位數 · 共 \(result.total >= 10000 ? "10000+" : "\(result.total)") 件上架"
+      }
+    }
+    rows = listings.prefix(6).map { listing in
+      var converted: String?
+      if let unit, listing.currency != unit, let value = rates.value(listing) {
+        converted = "≈ \(format(divine: value, rates: rates, unit: unit))"
+      }
+      return Row(id: listing.id, left: "\(number(listing.amount)) \(currencyName(listing.currency))",
+                 converted: converted, right: age(listing.indexed))
+    }
+    if rows.isEmpty { status = "目前沒有可直接購買的上架物品。" }
+    else { priceNote = priceNote ?? "共 \(result.total >= 10000 ? "10000+" : "\(result.total)") 件上架" }
+  }
+
+  private func apply(_ quote: Quote, rates: Rates, market: String? = nil, own: String? = nil) {
     guard let value = quote.divine else { return }
-    let exalted = await client.exaltedPerDivine
-    if isDivine, let exalted {
-      price = "\(number(exalted)) 崇高石"
-      let chaos = await client.chaosPerDivine
-      equivalent = chaos.map { "≈ \(number($0)) 混沌石" }
+    let others = ["chaos", "exalted"].filter { rates.divine[$0] != nil }
+    if own == "Divine Orb", let first = others.first {
+      price = format(divine: value, rates: rates, unit: first)
+      equivalent = others.dropFirst().first.map { "≈ \(format(divine: value, rates: rates, unit: $0))" }
     } else {
-      price = await format(divine: value)
-      equivalent = value >= 1 ? exalted.map { "≈ \(number(value * $0)) 崇高石" } : nil
+      var preferred = market ?? quote.market
+      // Never price a chaos or exalted orb in itself.
+      let itself = ["Chaos Orb": "chaos", "Exalted Orb": "exalted"][own ?? ""]
+      if preferred == itself { preferred = nil }
+      var unit = rates.unit(for: value, market: preferred)
+      if unit == itself { unit = others.first { $0 != itself } ?? "divine" }
+      price = format(divine: value, rates: rates, unit: unit)
+      let other = others.first { $0 != unit && $0 != itself }
+      equivalent = other.flatMap { id in
+        // Only add a second currency when the amount is meaningful in it.
+        rates.amount(value, in: id) >= 0.5 ? "≈ \(format(divine: value, rates: rates, unit: id))" : nil
+      }
     }
     change = quote.change
     priceNote = ["poe.ninja 參考價", quote.count.map { "\($0) 件上架" }].compactMap { $0 }.joined(separator: " · ")
   }
 
-  private func format(divine value: Double?) async -> String {
+  private func format(divine value: Double?, rates: Rates, unit: String? = nil) -> String {
     guard let value else { return "—" }
-    if value >= 1 { return "\(number(value)) 神聖石" }
-    if let rate = await client.exaltedPerDivine {
-      return "\(number(value * rate)) 崇高石"
-    }
-    return "\(number(value)) 神聖石"
+    let unit = unit ?? rates.unit(for: value)
+    return "\(number(rates.amount(value, in: unit))) \(currencyName(unit))"
   }
 
   private func number(_ value: Double) -> String {
@@ -212,6 +336,7 @@ struct PriceView: View {
   @ObservedObject var model: PriceModel
   let close: () -> Void
   let layout: () -> Void
+  var releaseFocus: () -> Void = {}
   @FocusState private var searching: Bool
 
   private let gold = Color(red: 0.91, green: 0.78, blue: 0.51)
@@ -294,15 +419,25 @@ struct PriceView: View {
     }
     if let title = model.listTitle {
       Divider()
-      Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title).font(.system(size: 12, weight: .medium))
+        if let note = model.listNote {
+          Text(note).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .foregroundStyle(.secondary)
       ForEach(model.rows) { row in
-        HStack {
+        HStack(spacing: 6) {
           Text(row.left).monospacedDigit()
+          if let converted = row.converted {
+            Text(converted).font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+          }
           Spacer()
           Text(row.right).font(.system(size: 11)).foregroundStyle(.secondary)
         }
       }
     }
+    if !model.conditions.isEmpty { advanced }
     if model.loading {
       HStack(spacing: 8) {
         ProgressView().controlSize(.small)
@@ -312,16 +447,221 @@ struct PriceView: View {
     if let status = model.status {
       Text(status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
-    if let page = model.page {
-      Button("在瀏覽器開啟官方市集") { NSWorkspace.shared.open(page) }
-        .controlSize(.small)
+    if model.page != nil || !model.conditions.isEmpty {
+      HStack(spacing: 8) {
+        if let page = model.page {
+          control("在瀏覽器開啟官方市集") { NSWorkspace.shared.open(page) }
+        }
+        if !model.conditions.isEmpty {
+          Spacer()
+          control(model.showAdvanced ? "收合進階" : "進階", icon: model.showAdvanced ? "chevron.up" : "chevron.down") {
+            if model.showAdvanced { releaseFocus() }
+            model.showAdvanced.toggle()
+          }
+        }
+      }
+    }
+  }
+
+  private func control(_ title: String, icon: String? = nil, prominent: Bool = false, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      HStack(spacing: 4) {
+        Text(title)
+        if let icon { Image(systemName: icon).font(.system(size: 9, weight: .bold)) }
+      }
+      .font(.system(size: 12, weight: prominent ? .semibold : .regular))
+      .foregroundStyle(prominent ? Color.black : Color.primary)
+      .padding(.horizontal, 9)
+      .padding(.vertical, 4)
+      .background(RoundedRectangle(cornerRadius: 6).fill(prominent ? gold : Color.white.opacity(0.12)))
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .focusable(false)
+  }
+
+  @ViewBuilder private var advanced: some View {
+    if model.showAdvanced {
+      let count = model.conditions.filter(\.selected).count
+      let invalid = model.conditions.contains { $0.selected && $0.isInvalid }
+      let blocked = count == 0 || invalid || model.loading
+      Divider()
+      VStack(alignment: .leading, spacing: 8) {
+        HStack {
+          Text("勾選搜尋條件，點數值可修改").font(.system(size: 12, weight: .medium))
+          Spacer()
+          Text("需用滑鼠操作").font(.system(size: 11))
+        }
+        .foregroundStyle(.secondary)
+        // Leave room for the results above so the panel fits on the screen.
+        let room = min(230, max(110, (NSScreen.main?.visibleFrame.height ?? 800) - 480))
+        if CGFloat(model.conditions.count) * 25 > room {
+          ScrollView { conditionList.padding(.trailing, 8) }.frame(height: room)
+        } else {
+          conditionList
+        }
+        if model.slack > 0 {
+          Button { model.allowSlack.toggle() } label: {
+            HStack(spacing: 7) {
+              checkbox(model.allowSlack)
+              Text("允許少符合 \(model.slack) 項詞綴").foregroundStyle(.secondary)
+              Spacer()
+            }
+            .font(.system(size: 12))
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .focusable(false)
+        }
+        HStack(spacing: 8) {
+          control("用所選 \(count) 項條件搜尋", prominent: true, action: submit)
+            .disabled(blocked)
+            .opacity(blocked ? 0.45 : 1)
+          if invalid { Text("請輸入數字").font(.system(size: 11)).foregroundStyle(.red) }
+        }
+      }
+    }
+  }
+
+  private func submit() {
+    guard !model.loading, model.conditions.contains(where: \.selected),
+          !model.conditions.contains(where: { $0.selected && $0.isInvalid }) else { return }
+    releaseFocus()
+    Task { await model.searchSelected() }
+  }
+
+  private func checkbox(_ on: Bool) -> some View {
+    Image(systemName: on ? "checkmark.square.fill" : "square").foregroundStyle(on ? gold : Color.secondary)
+  }
+
+  private var conditionList: some View {
+    VStack(alignment: .leading, spacing: 2) {
+      ForEach(model.conditions) { condition in
+        HStack(spacing: 4) {
+          Button { model.toggle(condition.id) } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+              checkbox(condition.selected)
+              Text(condition.label)
+                .foregroundStyle(condition.selected ? Color.primary : Color.secondary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+              Spacer(minLength: 4)
+            }
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .focusable(false)
+          .accessibilityAddTraits(condition.selected ? .isSelected : [])
+          if condition.isEditable {
+            Text(condition.shownAsMaximum ? "≤" : "≥").font(.system(size: 11)).foregroundStyle(.secondary)
+            BoundField(text: condition.shownBound, label: condition.label, dimmed: !condition.selected,
+                       onChange: { model.edit(condition.id, $0) }, onSubmit: submit)
+              .frame(width: 48, height: 15)
+              .padding(.horizontal, 4)
+              .padding(.vertical, 2)
+              .background(RoundedRectangle(cornerRadius: 4).fill(.white.opacity(0.1)))
+              .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(condition.isInvalid ? Color.red : .clear))
+          }
+        }
+        .font(.system(size: 12))
+      }
     }
   }
 }
 
+/// A text field that may take keyboard focus from the game when clicked.
+private final class BoundTextField: NSTextField {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+private struct BoundField: NSViewRepresentable {
+  let text: String
+  let label: String
+  let dimmed: Bool
+  let onChange: (String) -> Void
+  let onSubmit: () -> Void
+
+  final class Coordinator: NSObject, NSTextFieldDelegate {
+    var parent: BoundField
+    init(_ parent: BoundField) { self.parent = parent }
+    func controlTextDidChange(_ note: Notification) {
+      if let field = note.object as? NSTextField { parent.onChange(field.stringValue) }
+    }
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+      guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+      parent.onSubmit()
+      return true
+    }
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+  func makeNSView(context: Context) -> BoundTextField {
+    let field = BoundTextField(string: text)
+    field.isBordered = false
+    field.drawsBackground = false
+    field.focusRingType = .none
+    field.alignment = .right
+    field.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    field.placeholderString = "不限"
+    field.usesSingleLineMode = true
+    field.cell?.isScrollable = true
+    field.setAccessibilityLabel(label)
+    field.delegate = context.coordinator
+    return field
+  }
+
+  func updateNSView(_ field: BoundTextField, context: Context) {
+    context.coordinator.parent = self
+    if field.stringValue != text { field.stringValue = text }
+    field.textColor = dimmed ? .secondaryLabelColor : .labelColor
+  }
+}
+
+/// Lets the first click reach the controls while the game keeps keyboard focus.
+private final class PriceHostingView: NSHostingView<PriceView> {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 private final class PricePanel: NSPanel {
   var onCancel: (() -> Void)?
-  override var canBecomeKey: Bool { true }
+  /// Only text fields may take keyboard focus from the game.
+  var wantsKey = false
+  override var canBecomeKey: Bool { wantsKey }
+
+  override func sendEvent(_ event: NSEvent) {
+    if event.type == .leftMouseDown {
+      let point = event.locationInWindow
+      if point.y > frame.height - 50, point.x < frame.width - 45 {
+        wantsKey = true
+      } else if let field = Self.boundField(at: point, in: contentView) {
+        wantsKey = true
+        if !isKeyWindow { makeKey() }
+        if field.currentEditor() == nil {
+          makeFirstResponder(field)
+          field.currentEditor()?.selectAll(nil)
+          return
+        }
+      }
+    }
+    super.sendEvent(event)
+  }
+
+  private static func boundField(at point: NSPoint, in view: NSView?) -> BoundTextField? {
+    guard let view, !view.isHidden else { return nil }
+    if let field = view as? BoundTextField {
+      // Include the padding drawn around the field.
+      let area = field.convert(field.bounds, to: nil).insetBy(dx: -4, dy: -2)
+      if let clip = field.enclosingScrollView, !clip.convert(clip.bounds, to: nil).contains(point) { return nil }
+      return area.contains(point) ? field : nil
+    }
+    for child in view.subviews {
+      if let field = boundField(at: point, in: child) { return field }
+    }
+    return nil
+  }
   override var canBecomeMain: Bool { false }
   override func cancelOperation(_ sender: Any?) { onCancel?() }
 }
@@ -342,6 +682,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   private var clipboardCount = 0
   private var lastTick = Date()
   private var copyKeyDown = false
+  private var hold = CopyHold()
   private var pendingCopy: (pressed: Date, control: Bool)?
   private var activity: NSObjectProtocol?
 
@@ -364,7 +705,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let center = NSWorkspace.shared.notificationCenter
     center.addObserver(self, selector: #selector(frontAppChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
     frontAppChanged()
-    PriceLog.write("started")
+    PriceLog.write("started, key state access \(CGPreflightListenEventAccess())")
     if CommandLine.arguments.contains("--from-launcher") {
       center.addObserver(self, selector: #selector(appTerminated), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
     }
@@ -504,6 +845,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
       clipboardTimer?.invalidate()
       clipboardTimer = nil
       pendingCopy = nil
+      hold = CopyHold()
       if let activity { ProcessInfo.processInfo.endActivity(activity) }
       activity = nil
     } else if clipboardTimer == nil {
@@ -528,13 +870,34 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let pasteboard = NSPasteboard.general
     let count = pasteboard.changeCount
     checkCopyKey(copied: count != clipboardCount)
+    if hold.isActive {
+      if hold.update(keySample(), now: Date()) {
+        PriceLog.write("Control+C long press detected, \(model.openAdvanced())")
+      }
+      if let report = hold.report { PriceLog.write(report) }
+    }
     // The new text can arrive a moment after the count changes, so try again on the next tick.
     guard count != clipboardCount, let text = pasteboard.string(forType: .string) else { return }
     clipboardCount = count
     let item = model.dictionary.parse(text).flatMap { $0.fromGame ? $0 : nil }
+    // Holding the keys can make the game copy the same item again.
+    if item != nil, !panel.isKeyWindow {
+      let repeated = hold.isRepeat(text, keys: keySample(), now: Date())
+      if let report = hold.report { PriceLog.write(report) }
+      if repeated { return }
+    }
     log(text, item)
     guard let item else { return }
     Task { await display(item, at: NSEvent.mouseLocation, started: Date()) }
+  }
+
+  private func keySample() -> KeySample {
+    let state = CGEventSourceStateID.combinedSessionState
+    let control = CGEventSource.flagsState(state).contains(.maskControl)
+      || CGEventSource.flagsState(.hidSystemState).contains(.maskControl)
+    return KeySample(control: control, c: CGEventSource.keyState(state, key: CGKeyCode(kVK_ANSI_C)),
+                     presses: CGEventSource.counterForEventType(state, eventType: .keyDown),
+                     releases: CGEventSource.counterForEventType(state, eventType: .keyUp))
   }
 
   /// Says so when the copy shortcut was pressed but the game copied nothing.
@@ -562,7 +925,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     await Task.yield()
     present(at: mouse)
     await lookup.value
-    PriceLog.write("shown after \(milliseconds(since: started)) ms, rows \(model.rows.count), price \(model.price ?? "-"), status \(model.status ?? "-")")
+    PriceLog.write("shown after \(milliseconds(since: started)) ms, rows \(model.rows.count), price \(model.price ?? "-"), status \(model.status ?? "-")\(model.listNote.map { ", \($0)" } ?? "")\(model.rows.isEmpty ? "" : ", listings " + model.rows.map(\.left).joined(separator: " / "))")
   }
 
   private func milliseconds(since date: Date) -> Int { Int(-date.timeIntervalSinceNow * 1000) }
@@ -592,10 +955,11 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     panel.delegate = self
     panel.onCancel = { [weak self] in self?.hide() }
-    hosting = NSHostingView(rootView: PriceView(
+    hosting = PriceHostingView(rootView: PriceView(
       model: model,
       close: { [weak self] in self?.hide() },
-      layout: { [weak self] in DispatchQueue.main.async { self?.fitPanel() } }))
+      layout: { [weak self] in DispatchQueue.main.async { self?.fitPanel() } },
+      releaseFocus: { [weak self] in DispatchQueue.main.async { self?.releaseFocus() } }))
     panel.contentView = hosting
   }
 
@@ -627,7 +991,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     hideTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
       MainActor.assumeIsolated {
         guard let self, self.panel.isVisible else { return }
-        if self.panel.isKeyWindow || self.model.loading || self.panel.frame.contains(NSEvent.mouseLocation) {
+        if self.panel.isKeyWindow || self.model.loading || self.model.showAdvanced || self.panel.frame.contains(NSEvent.mouseLocation) {
           self.scheduleHide()
         } else {
           self.hide()
@@ -637,8 +1001,20 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   }
 
   private func focusSearch() {
+    panel.wantsKey = true
     panel.makeKeyAndOrderFront(nil)
     model.focusSearch += 1
+    updateEscape()
+  }
+
+  /// Gives keyboard focus back to the game and leaves the panel on screen.
+  private func releaseFocus() {
+    guard panel.isKeyWindow else { return }
+    panel.makeFirstResponder(nil)
+    panel.wantsKey = false
+    // A non-activating panel only lets go of focus when it is ordered out.
+    panel.orderOut(nil)
+    panel.orderFrontRegardless()
     updateEscape()
   }
 
@@ -651,12 +1027,13 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   func hide() {
     hideTimer?.invalidate()
     panel.orderOut(nil)
+    panel.wantsKey = false
     model.reset()
     updateEscape()
   }
 
   func windowDidBecomeKey(_ notification: Notification) { updateEscape() }
-  func windowDidResignKey(_ notification: Notification) { updateEscape() }
+  func windowDidResignKey(_ notification: Notification) { panel.wantsKey = false; updateEscape() }
 
   // MARK: Demo
 

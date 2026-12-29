@@ -106,6 +106,394 @@ check("rare the character cannot equip", unusableRare?.title == "蒼穹 足跡" 
 let unusableEnglish = dictionary.parse("Item Class: Helmets\nRarity: Unique\nYou cannot use this item. Its stats will be ignored\n--------\nGoldrim\nFelt Cap\n--------\n")
 check("English unusable notice", unusableEnglish?.unique?.en == "Goldrim")
 
+// MARK: Rare search
+
+func json(_ search: TradeQuery.Similar?) -> String {
+  guard let search, let data = try? JSONSerialization.data(withJSONObject: search.query, options: [.sortedKeys]) else { return "" }
+  return String(decoding: data, as: UTF8.self)
+}
+func gear(_ itemClass: String, _ body: String) -> ParsedItem? {
+  dictionary.parse("物品種類: \(itemClass)\n稀有度: 稀有\n測試\n測試\n--------\n\(body)")
+}
+
+let rareBow = dictionary.parse("""
+物品種類: 弓
+稀有度: 稀有
+顱祭 雷鳴
+毀滅者之弓
+--------
+品質: +20% (augmented)
+物理傷害: 240 到 468 (augmented)
+暴擊率: 7.85% (augmented)
+每秒攻擊次數: 1.15
+--------
+需求: 等級 78, 122 (augmented) 敏捷
+--------
+插槽: S S 
+--------
+物品等級: 80
+--------
+弓的攻擊額外發射1支箭矢 (rune)
+弓攻擊擁有+50%滿溢機率發射一個額外投射物 (rune)
+--------
+{ 固定詞綴 }
+弓雨技能發射的投射物數量增加50%
+--------
+{ 前綴 "征服者的"(階層：3) — 傷害,物理,攻擊 }
+增加61(55-64)%物理傷害
++129(124-149)命中值
+{ 已褻瀆 前綴 "殘酷的"(階層：3) — 傷害,物理,攻擊 }
+增加137(135-154)%物理傷害
+{ 已工藝 前綴 "鋒利的"(階層：3) — 傷害,物理,攻擊 }
+附加18(16-24)至40(28-42)物理傷害
+{ 已破裂 後綴 "奪位之"(階層：1) — 攻擊,暴擊 }
+增加57(57-66)%暴擊率
+{ 已破裂 後綴 "絕望之"(階層：1) — 魔力,物理,攻擊 }
+以8.31(8-8.9)%物理傷害偷取魔力
+{ 已破裂 後綴 "長才之"(階層：3) }
+減少25%能力值需求
+--------
+破裂之物
+""")
+check("same stat from two modifiers is added", rareBow?.stats.first { $0.stat == "1509134228" }?.value == 198)
+check("reduced wording becomes a negative value", rareBow?.stats.first { $0.stat == "3639275092" }?.value == -25)
+check("local crit on weapons", rareBow?.stats.contains { $0.ids == ["explicit.stat_2375316951"] } == true)
+check("global crit on gloves", gear("手套", "增加15%暴擊率")?.stats.first?.ids == ["explicit.stat_587431675"])
+check("local evasion on boots", boots?.stats[1].ids == ["explicit.stat_124859000"])
+check("global evasion on rings", gear("戒指", "增加20%閃避值")?.stats.first?.ids == ["explicit.stat_2106365538"])
+check("fixed numbers are not averaged in", gear("胸甲", "每10點力量，增加4%武器傷害")?.stats.first?.value == 4)
+check("unscalable suffix", gear("戒指", "增加30%移動速度 — 無法變動的值")?.stats.count == 1)
+
+let bowSearch = json(rareBow.flatMap { TradeQuery.similar($0) })
+check("weapon searched by DPS", bowSearch.contains("\"pdps\":{\"min\":366}") && !bowSearch.contains("1509134228"))
+check("implicit and filler left out", !bowSearch.contains("implicit.") && !bowSearch.contains("669069897"))
+let bootSearch = json(boots.flatMap { TradeQuery.similar($0) })
+check("boots keep movement speed and defence", bootSearch.contains("pseudo_increased_movement_speed") && bootSearch.contains("\"ev\""))
+check("best modifier required", bootSearch.range(of: "pseudo_total_life[^\\]]*\\],\"type\":\"and\"", options: .regularExpression) != nil)
+check("defences compared at 20% quality", gear("鞋子", "閃避值: 100\n--------\n物品等級: 80\n--------\n增加50%閃避值")?.properties.defences["ev"] == 120)
+
+let ring = dictionary.parse("""
+物品種類: 戒指
+稀有度: 稀有
+怒火 寶戒
+鍛鐵戒指
+--------
+需求: 等級 52
+--------
+物品等級: 77
+--------
+{ 固定詞綴 — 傷害,物理,攻擊 }
+攻擊附加1至4物理傷害
+--------
+{ 前綴 "陽剛的"(階層：1) — 生命 }
++124(120-139)最大生命
+{ 前綴 "冰河的"(階層：3) — 傷害,元素,冰冷,攻擊 }
+攻擊附加15(14-15)至22(22-24)冰冷傷害
+{ 前綴 "鍛煉的"(階層：2) — 傷害,物理,攻擊 }
+攻擊附加15(10-15)至26(18-26)物理傷害
+{ 已破裂 後綴 "鮮血之"(階層：1) }
+位於你風暴中的敵人會-23(-25--15)%全元素抗性
+{ 後綴 "積雨雲之"(階層：5) — 元素,閃電,抗性 }
++24(21-25)%閃電抗性
+{ 後綴 "多彩之"(階層：2) — 元素,火焰,冰冷,閃電,抗性 }
++12(12-14)%全元素抗性
+--------
+破裂之物
+""")
+check("implicit does not replace the explicit stat", ring?.stats.first { $0.ids == ["explicit.stat_3032590688"] }?.value == 20.5)
+check("resistances merged", json(ring.flatMap { TradeQuery.similar($0) }).contains("\"id\":\"pseudo.pseudo_total_elemental_resistance\",\"value\":{\"min\":54}"))
+let plain = gear("戒指", "物品等級: 80\n--------\n攻擊附加1至4物理傷害\n--------\n+80最大生命\n+30%火焰抗性")
+check("implicit section without advanced text", plain?.stats.map(\.implicit) == [true, false, false])
+let enchanted = gear("項鍊", "物品等級: 80\n--------\n{ 附魔 }\n+20最大生命\n--------\n{ 前綴 \"x\"(階層：3) }\n+80最大生命")
+check("enchantment header skipped", enchanted?.stats.map(\.value) == [80])
+check("skill level kept exact", json(gear("十字弓", "+5全部投射物技能等級\n增加90%攻擊元素傷害").flatMap { TradeQuery.similar($0) }).contains("\"min\":5}"))
+check("looser searches exist", (0...TradeQuery.loosest).allSatisfy { level in boots.flatMap { TradeQuery.similar($0, looseness: level) } != nil })
+
+// MARK: Chosen conditions
+
+let choices = boots.flatMap { TradeQuery.similar($0) }?.conditions ?? []
+check("automatic conditions pre-checked", choices.filter(\.selected).count == 6 && choices.first?.property == "ev")
+check("skipped modifier offered unchecked", choices.filter { !$0.selected }.map(\.label) == ["增加76%閃避值", "+36%冰冷抗性"])
+check("condition ids unique", [rareBow, ring, boots].allSatisfy { item in
+  let ids = item.flatMap { TradeQuery.similar($0) }?.conditions.map(\.id) ?? []
+  return !ids.isEmpty && Set(ids).count == ids.count
+})
+check("combined total labelled", ring.flatMap { TradeQuery.similar($0) }?.conditions.contains { $0.label == "元素抗性總和 60" && $0.selected } == true)
+check("merged modifier labelled", rareBow.flatMap { TradeQuery.similar($0) }?.conditions.contains { $0.label == "增加61%物理傷害（合計 198）" } == true)
+check("unused DPS offered", gear("十字弓", "物理傷害: 29 到 101\n每秒攻擊次數: 1.65\n--------\n物品等級: 80\n--------\n+5全部投射物技能等級")
+  .flatMap { TradeQuery.similar($0) }?.conditions.first.map { $0.property == "pdps" && !$0.selected } == true)
+let picked = choices.map { choice -> TradeQuery.Condition in
+  var choice = choice
+  choice.selected = choice.property == "ev" || choice.stat?.stat == "3261801346"
+  return choice
+}
+let custom = boots.flatMap { TradeQuery.custom($0, conditions: picked, looseness: 0) }
+check("custom search uses only chosen conditions", json(custom).contains("\"ev\"") && json(custom).contains("3261801346")
+  && !json(custom).contains("pseudo") && json(custom).contains("armour.boots") && json(custom).contains("\"and\""))
+let unchanged = boots.flatMap { TradeQuery.similar($0) }.flatMap { auto in
+  TradeQuery.custom(boots!, conditions: auto.conditions, looseness: auto.looseness, slack: auto.slack).map { json($0) == json(auto) }
+}
+check("unchanged selection repeats the automatic search", unchanged == true)
+check("custom search needs a condition", boots.flatMap { TradeQuery.custom($0, conditions: [], looseness: 0) } == nil)
+
+// MARK: Unique conditions
+
+func uniqueChoices(_ text: String) -> (item: ParsedItem?, choices: [TradeQuery.Condition]) {
+  let item = dictionary.parse(text)
+  return (item, item.map(TradeQuery.uniqueConditions) ?? [])
+}
+func searchAll(_ entry: (item: ParsedItem?, choices: [TradeQuery.Condition])) -> String {
+  let all = entry.choices.map { choice -> TradeQuery.Condition in var choice = choice; choice.selected = true; return choice }
+  return json(entry.item.flatMap { TradeQuery.custom($0, conditions: all, looseness: 0) })
+}
+let flame = uniqueChoices("""
+物品種類: 弓
+稀有度: 傳奇
+你無法使用這項裝備，它的數值將被忽略
+--------
+希望之火
+部落弓
+--------
+物理傷害: 37 到 55
+火焰傷害: 189 到 462 (fire)
+暴擊率: 5.00%
+每秒攻擊次數: 1.32 (augmented)
+--------
+需求: 等級 50, 89 敏捷
+--------
+物品等級: 81
+--------
+{ 固定詞綴 }
+目標可同時受到你的+1個中毒影響
+--------
+賦予技能: 等級 18 燃焰漩渦
+--------
+{ 傳奇詞綴 — 傷害,元素,火焰,攻擊 }
+附加189(152-195)至462(449-517)火焰傷害
+{ 傳奇詞綴 — 攻擊,速度 }
+增加15(13-18)%攻擊速度
+{ 傳奇詞綴 — 元素,火焰,異常狀態 }
+由此武器施加的點燃會擴散至在2 公尺內停留
+0.5 秒的其他敵人
+{ 傳奇詞綴 }
+使點燃更快造成傷害的詞綴同時會影響其擴散的速度 — 無法變動的值
+{ 傳奇詞綴 — 傷害,元素,火焰,異常狀態 }
+加快60(50-100)%你造成的點燃造成傷害的速度
+{ 傳奇詞綴 — 傷害,元素,火焰 }
+火之化身 — 無法變動的值
+--------
+"只要還有一簇火焰在閃爍，我們的血脈就會延續。
+而當再也沒有任何東西能投入火中時，
+我們就焚燒敵人來取暖！"
+- 冬之絲克瑪．瓦拉什塔
+""")
+check("unique keeps default lookup", flame.item?.stats.isEmpty == true && flame.item.flatMap { TradeQuery.similar($0) } == nil)
+check("unique conditions start unchecked", !flame.choices.isEmpty && !flame.choices.contains(where: \.selected))
+check("unique variable mods, skill and DPS", flame.choices.map(\.id) == ["dps", "skill.blazing_vortex", "explicit.stat_709508406", "explicit.stat_210067635", "explicit.stat_2443492284", "corrupted"])
+check("unique search stays on that unique", searchAll(flame).contains("\"name\":\"The Flame of Hope\"") && searchAll(flame).contains("\"corrupted\":{\"option\":\"false\"}"))
+let tusk = uniqueChoices("""
+物品種類: 單手劍
+稀有度: 傳奇
+綠獠牙
+聖域之劍
+--------
+物理傷害: 18 到 35 (augmented)
+暴擊率: 5.00%
+每秒攻擊次數: 1.62 (augmented)
+--------
+需求: 等級 10, 11 力量, 15 敏捷
+--------
+物品等級: 81
+--------
+{ 固定詞綴 }
+受招架持續額外+2(1-2)秒
+--------
+{ 傳奇詞綴 — 傷害,物理,攻擊 }
+附加8(8-12)至18(14-20)物理傷害
+{ 傳奇詞綴 — 攻擊,速度 }
+增加12(10-15)%攻擊速度
+{ 傳奇詞綴 — 能力 }
++15(10-20)點敏捷
+{ 傳奇詞綴 }
+在副手時，無畏突刺在擊中時會施加受招架
+在主手時，擊中不會移除受招架減益效果
+在主手時，所有擊中皆視為消耗受招架減益效果 — 無法變動的值
+--------
+"戈爾瑟的綠獠牙擊退了不朽帝國的走狗，
+讓牠們夾著尾巴狼狽逃回薩恩……
+其餘則化為養分，滋養那片牠們膽敢以征伐玷汙的土地。"
+- 瑞佛領主
+""")
+check("fixed multi-line mod skipped", tusk.choices.map(\.id) == ["pdps", "implicit.stat_2427429583", "explicit.stat_1940865751", "explicit.stat_210067635", "explicit.stat_3261801346", "corrupted"])
+check("smaller penalty is better", searchAll(uniqueChoices("""
+物品種類: 魔力藥劑
+稀有度: 傳奇
+拉維安加之泉
+巨大魔力藥劑
+--------
+品質: +11% (augmented)
+每 2 秒恢復 51 (augmented) 魔力
+每次使用會從 75 充能次數中消耗 10 次
+目前有 75 充能次數
+--------
+需求: 等級 49
+--------
+物品等級: 81
+--------
+{ 傳奇詞綴 }
+此藥劑無法使用，但會持續套用其效果 — 無法變動的值
+{ 傳奇詞綴 }
+減少75(80-70)%恢復量
+--------
+“我該如何面對我在瓦爾克拉斯所目睹的一切？
+先祖保佑！我的酒杯，滿溢了。”
+——拉維安加，岡姆的前任顧問
+--------
+右鍵點擊以喝下藥劑。只有裝備於腰帶上時才會充能。在水井或殺死怪物可回復充能次數。
+""")).contains("\"id\":\"explicit.stat_700317374\",\"value\":{\"min\":-75}"))
+check("lower cost is better", searchAll(uniqueChoices("""
+物品種類: 護符
+稀有度: 傳奇
+山地之息
+藍玉護符
+--------
+持續 4 秒
+每次使用會從 40 充能次數中消耗 17 (augmented) 次
+目前有 40 充能次數
++25%冰冷抗性
+--------
+需求: 等級 5
+--------
+物品等級: 79
+--------
+{ 固定詞綴 }
+當你被冰冷傷害擊中時使用
+--------
+{ 傳奇詞綴 }
+每次使用減少15(15-10)%充能
+{ 傳奇詞綴 — 護符 }
+使用時賦予一顆暴擊球 — 無法變動的值
+--------
+"擁抱蒼穹、
+駕馭驅使雲霧雷電的勁風，
+方能體認自由的感動。"
+- 啞風之言
+--------
+達成特定條件時會自動使用。只有裝備於腰帶上時才會充能。可在水井，或是透過擊殺怪物補充。
+""")).contains("\"id\":\"explicit.stat_388617051\",\"value\":{\"max\":-15}"))
+check("quiver implicit", uniqueChoices("""
+物品種類: 箭袋
+稀有度: 傳奇
+卡迪羅的詭計
+灌注箭袋
+--------
+需求: 等級 66
+--------
+物品等級: 80
+--------
+{ 固定詞綴 — 攻擊,速度 }
+增加8(7-10)%攻擊速度
+--------
+{ 傳奇詞綴 — 攻擊 }
+每支射出的箭矢為逐漸增強、碎片、倒轉、鑽石、貪婪，或重擊箭矢 — 無法變動的值
+--------
+"人無法克服機運，但只要操縱得當，
+所有結果都能有其裨益……"
+- 卡迪羅．普蘭德斯
+--------
+持弓時才可裝備。
+""").choices.map(\.id) == ["implicit.stat_681332047", "corrupted"])
+let extra = uniqueChoices("""
+物品種類: 頭部
+稀有度: 傳奇
+血之代價
+兇猛巨盔
+--------
+護甲值: 507
+--------
+插槽: S
+--------
+物品等級: 82
+--------
+{ 汙染附魔 }
+增加5%移動速度
+--------
+{ 傳奇詞綴 }
+你存在範圍內的隊員施放法術時，
+你獻祭10(5-15)%的魔力，而隊伍成員會偷取該魔力
+{ 傳奇詞綴 }
++100(100-100)最大生命
+--------
+已汙染
+""")
+check("multi-line, enchant, sockets and corrupted", extra.choices.map(\.id) == ["enchant.stat_2250533757", "explicit.stat_603021645", "sockets", "corrupted"]
+  && searchAll(extra).contains("\"rune_sockets\":{\"min\":1}") && searchAll(extra).contains("\"corrupted\":{\"option\":\"true\"}"))
+check("no conditions for unidentified or typed uniques", unidentified.map(TradeQuery.uniqueConditions)?.isEmpty == true
+  && dictionary.parse("金縷帽").map(TradeQuery.uniqueConditions)?.isEmpty == true)
+
+// MARK: Edited limits
+
+func edited(_ entry: (item: ParsedItem?, choices: [TradeQuery.Condition]), _ id: String, _ text: String) -> (TradeQuery.Condition, String) {
+  var choice = entry.choices.first { $0.id == id }!
+  choice.selected = false
+  choice.edit(text)
+  return (choice, json(entry.item.flatMap { TradeQuery.custom($0, conditions: [choice], looseness: 0) }))
+}
+let bootEntry = (item: boots, choices: choices)
+let life = edited(bootEntry, "pseudo.pseudo_total_life", "120")
+check("editing checks the condition and sets the limit", life.0.selected && life.1.contains("\"min\":120") && !life.1.contains("142"))
+check("edited DPS or defence", edited(bootEntry, "ev", "４００").1.contains("\"ev\":{\"min\":400}"))
+check("empty limit means any value", edited(bootEntry, "explicit.stat_3261801346", " ").1.contains("[{\"id\":\"explicit.stat_3261801346\"}]"))
+check("invalid limit blocks the search", ["abc", "1e5", "12-3", "nan"].allSatisfy { edited(bootEntry, "ev", $0).0.isInvalid && edited(bootEntry, "ev", $0).1.isEmpty })
+let penalty = edited(uniqueChoices("""
+物品種類: 魔力藥劑
+稀有度: 傳奇
+拉維安加之泉
+巨大魔力藥劑
+--------
+物品等級: 81
+--------
+{ 傳奇詞綴 }
+減少75(80-70)%恢復量
+"""), "explicit.stat_700317374", "72.5")
+check("reduced wording is edited as shown", penalty.0.shownAsMaximum && penalty.1.contains("\"min\":-72.5"))
+check("untouched limit keeps selection", { var c = choices.last!; c.edit(c.shownBound); return !c.selected }())
+
+// MARK: Long press
+
+let t0 = Date(timeIntervalSince1970: 0)
+var hold = CopyHold()
+let hidden = KeySample(control: true, c: false, presses: 5, releases: 4)
+check("first copy is new", !hold.isRepeat("a", keys: hidden, now: t0))
+check("short hold does nothing", !hold.update(hidden, now: t0 + 0.5))
+check("repeat ignored during hold", hold.isRepeat("a", keys: hidden, now: t0 + 0.6))
+check("long press without seeing C", hold.update(KeySample(control: true, c: false, presses: 9, releases: 4), now: t0 + 1))
+check("long press fires once", !hold.update(hidden, now: t0 + 2) && hold.isRepeat("a", keys: hidden, now: t0 + 2))
+let released = KeySample(control: true, c: false, presses: 5, releases: 5)
+check("releasing C ends the hold", !hold.update(released, now: t0 + 3) && !hold.isActive && hold.report?.contains("repeats 2") == true)
+check("copy without Control starts nothing", !hold.isRepeat("a", keys: KeySample(control: false, c: false), now: t0 + 3) && !hold.isActive)
+let seen = KeySample(control: true, c: true)
+_ = hold.isRepeat("a", keys: seen, now: t0 + 4)
+check("other key release ignored when C is seen", hold.update(KeySample(control: true, c: true, releases: 1), now: t0 + 5))
+check("visible C release ends the hold", !hold.update(KeySample(control: true, c: false), now: t0 + 6) && !hold.isActive)
+_ = hold.isRepeat("a", keys: hidden, now: t0 + 7)
+check("releasing Control ends the hold", !hold.update(KeySample(control: false, c: false, releases: 4), now: t0 + 9) && !hold.isActive)
+
+// MARK: Currency
+
+let rates = Rates(divine: ["exalted": 1 / 372.8, "chaos": 1 / 16.4])
+func listing(_ amount: Double, _ currency: String) -> Listing { Listing(id: "\(Int(amount))\(currency)", amount: amount, currency: currency, indexed: nil) }
+let mixedPrices = [listing(1, "unknown"), listing(11, "chaos"), listing(200, "exalted"), listing(1, "divine"), listing(10, "exalted")]
+check("listings sorted by value", rates.sorted(mixedPrices).map(\.id) == ["10exalted", "200exalted", "11chaos", "1divine", "1unknown"])
+check("conversion", abs(rates.amount(rates.value(listing(1, "chaos"))!, in: "exalted") - 22.73) < 0.01)
+check("default units", rates.unit(for: 10 / 372.8) == "exalted" && rates.unit(for: 5 / 16.4) == "chaos" && rates.unit(for: 2) == "divine")
+check("market currency preferred", rates.unit(for: 1.2 / 16.4, market: "chaos") == "chaos" && rates.unit(for: 0.4 / 16.4, market: "chaos") == "exalted")
+let cheap = [listing(1, "exalted"), listing(5, "chaos"), listing(6, "chaos"), listing(6, "chaos"), listing(7, "chaos")]
+check("market majority", rates.market(cheap) == "chaos")
+check("estimate ignores one cheap listing", rates.estimate(cheap) == rates.value(listing(6, "chaos")))
+check("without rates", Rates().unit(for: 0.5) == "divine" && Rates().estimate([listing(3, "exalted")]) == nil)
+
+
 if CommandLine.arguments.contains("--live") {
   let client = PriceClient()
   let leagues = try await client.leagues()
