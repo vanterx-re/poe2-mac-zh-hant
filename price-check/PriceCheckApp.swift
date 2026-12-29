@@ -33,6 +33,7 @@ final class PriceModel: ObservableObject {
   struct Row: Identifiable {
     let id: String
     let left: String
+    var converted: String?
     let right: String
   }
 
@@ -43,6 +44,7 @@ final class PriceModel: ObservableObject {
   @Published var priceNote: String?
   @Published var change: Double?
   @Published var listTitle: String?
+  @Published var listNote: String?
   @Published var rows: [Row] = []
   @Published var status: String?
   @Published var loading = false
@@ -59,7 +61,7 @@ final class PriceModel: ObservableObject {
   func reset() {
     generation += 1
     title = ""; subtitle = ""; price = nil; equivalent = nil; priceNote = nil; change = nil
-    listTitle = nil; rows = []; status = nil; loading = false; page = nil; query = ""
+    listTitle = nil; listNote = nil; rows = []; status = nil; loading = false; page = nil; query = ""
   }
 
   func select(_ name: ItemName) {
@@ -91,22 +93,24 @@ final class PriceModel: ObservableObject {
     }
     guard current == generation else { return }
 
+    let rates = await client.rates
+    guard current == generation else { return }
     var query: [String: Any]?
+    var reference: Quote?
+    var isSimilar = false
     if let unique = item.unique {
       let known = dictionary.uniqueBases[unique.en] ?? []
       let base = item.base?.en ?? (known.count == 1 ? known[0] : nil)
-      if let quote = await client.quote(unique: unique.en, base: base, corrupted: item.corrupted) {
-        await apply(quote)
-      }
+      reference = await client.quote(unique: unique.en, base: base, corrupted: item.corrupted)
+      guard current == generation else { return }
+      if let reference { apply(reference, rates: rates) }
       query = TradeQuery.named(unique.en, base: base)
       listTitle = "目前上架最低價"
     } else if item.rarity == .unique, let base = item.base {
       let quotes = await client.uniqueQuotes(base: base.en)
       let chinese = Dictionary(dictionary.names.filter(\.isUnique).map { ($0.en, $0.zh) }, uniquingKeysWith: { a, _ in a })
-      var found: [Row] = []
-      for (index, entry) in quotes.prefix(8).enumerated() {
-        found.append(Row(id: "\(index)", left: chinese[entry.name] ?? entry.name,
-                         right: await format(divine: entry.quote.divine)))
+      let found = quotes.prefix(8).enumerated().map { index, entry in
+        Row(id: "\(index)", left: chinese[entry.name] ?? entry.name, right: format(divine: entry.quote.divine, rates: rates))
       }
       guard current == generation else { return }
       listTitle = "未鑑定，這個基底可能是"
@@ -118,13 +122,16 @@ final class PriceModel: ObservableObject {
     } else if item.rarity == .rare || (item.rarity == .magic && !item.stats.isEmpty) {
       if let similar = TradeQuery.similar(item) {
         query = similar.query
-        listTitle = "類似裝備最低價（\(item.stats.count) 條詞綴中至少 \(similar.required) 條達八成）"
+        isSimilar = true
+        listTitle = "類似裝備最低價"
+        listNote = similar.summary
       } else {
         status = "讀不到可搜尋的詞綴。稀有裝備的價格由詞綴決定，無法只用名稱查價。"
       }
     } else if let base = item.base {
       if let quote = await client.quote(currency: base.en) {
-        await apply(quote, isDivine: base.en == "Divine Orb")
+        guard current == generation else { return }
+        apply(quote, rates: rates, own: base.en)
       } else {
         query = TradeQuery.named(nil, base: base.en)
         let gem = item.itemClass == "Skill Gems" || item.itemClass == "Support Gems"
@@ -136,15 +143,55 @@ final class PriceModel: ObservableObject {
     if let query {
       do {
         var result = try await client.trade(query)
-        if result.listings.isEmpty, !item.unidentified, let wider = TradeQuery.similar(item, relaxed: true) {
-          result = try await client.trade(wider.query)
+        var level = 0
+        // Widen the search while too few listings are found to judge a price.
+        while isSimilar, result.listings.count < 3, level < TradeQuery.loosest {
+          level += 1
           guard current == generation else { return }
-          listTitle = "類似裝備最低價（\(item.stats.count) 條詞綴中至少 \(wider.required) 條達八成）"
+          guard let wider = TradeQuery.similar(item, looseness: level) else { break }
+          let found: TradeResult
+          do { found = try await client.trade(wider.query) } catch {
+            if result.listings.isEmpty { throw error }
+            break
+          }
+          guard current == generation else { return }
+          if found.listings.count > result.listings.count {
+            result = found
+            listNote = wider.summary
+          }
         }
         guard current == generation else { return }
         page = result.page
-        rows = result.listings.prefix(6).map { listing in
-          Row(id: listing.id, left: "\(number(listing.amount)) \(currencyName(listing.currency))", right: age(listing.indexed))
+        let listings = rates.sorted(result.listings)
+        let estimate = rates.estimate(listings)
+        let market = rates.market(listings)
+        var unit = market
+        if let reference, let value = reference.divine {
+          apply(reference, rates: rates, market: market)
+          unit = rates.unit(for: value, market: market)
+          if let market, market != unit, let estimate, rates.unit(for: estimate, market: market) == market {
+            // The reference is too small for the market's currency, so bridge the two.
+            equivalent = "≈ \(format(divine: value, rates: rates, unit: market))"
+            unit = market
+          }
+          if let estimate, listings.count >= 3, estimate > value * 3 || estimate * 3 < value {
+            listNote = "目前上架價約 \(format(divine: estimate, rates: rates, unit: unit))，與 poe.ninja 參考價差距較大"
+          }
+        } else if let estimate {
+          let chosen = rates.unit(for: estimate, market: market)
+          unit = chosen
+          if isSimilar {
+            price = "約 \(format(divine: estimate, rates: rates, unit: chosen))"
+            priceNote = "最低 \(min(5, listings.count)) 件的中位數 · 共 \(result.total >= 10000 ? "10000+" : "\(result.total)") 件上架"
+          }
+        }
+        rows = listings.prefix(6).map { listing in
+          var converted: String?
+          if let unit, listing.currency != unit, let value = rates.value(listing) {
+            converted = "≈ \(format(divine: value, rates: rates, unit: unit))"
+          }
+          return Row(id: listing.id, left: "\(number(listing.amount)) \(currencyName(listing.currency))",
+                     converted: converted, right: age(listing.indexed))
         }
         if rows.isEmpty { status = "目前沒有可直接購買的上架物品。" }
         else { priceNote = priceNote ?? "共 \(result.total >= 10000 ? "10000+" : "\(result.total)") 件上架" }
@@ -152,6 +199,7 @@ final class PriceModel: ObservableObject {
       } catch {
         guard current == generation else { return }
         listTitle = nil
+        listNote = nil
         problems.append(error.localizedDescription)
       }
     }
@@ -160,28 +208,34 @@ final class PriceModel: ObservableObject {
     loading = false
   }
 
-  private func apply(_ quote: Quote, isDivine: Bool = false) async {
+  private func apply(_ quote: Quote, rates: Rates, market: String? = nil, own: String? = nil) {
     guard let value = quote.divine else { return }
-    let exalted = await client.exaltedPerDivine
-    if isDivine, let exalted {
-      price = "\(number(exalted)) 崇高石"
-      let chaos = await client.chaosPerDivine
-      equivalent = chaos.map { "≈ \(number($0)) 混沌石" }
+    let others = ["chaos", "exalted"].filter { rates.divine[$0] != nil }
+    if own == "Divine Orb", let first = others.first {
+      price = format(divine: value, rates: rates, unit: first)
+      equivalent = others.dropFirst().first.map { "≈ \(format(divine: value, rates: rates, unit: $0))" }
     } else {
-      price = await format(divine: value)
-      equivalent = value >= 1 ? exalted.map { "≈ \(number(value * $0)) 崇高石" } : nil
+      var preferred = market ?? quote.market
+      // Never price a chaos or exalted orb in itself.
+      let itself = ["Chaos Orb": "chaos", "Exalted Orb": "exalted"][own ?? ""]
+      if preferred == itself { preferred = nil }
+      var unit = rates.unit(for: value, market: preferred)
+      if unit == itself { unit = others.first { $0 != itself } ?? "divine" }
+      price = format(divine: value, rates: rates, unit: unit)
+      let other = others.first { $0 != unit && $0 != itself }
+      equivalent = other.flatMap { id in
+        // Only add a second currency when the amount is meaningful in it.
+        rates.amount(value, in: id) >= 0.5 ? "≈ \(format(divine: value, rates: rates, unit: id))" : nil
+      }
     }
     change = quote.change
     priceNote = ["poe.ninja 參考價", quote.count.map { "\($0) 件上架" }].compactMap { $0 }.joined(separator: " · ")
   }
 
-  private func format(divine value: Double?) async -> String {
+  private func format(divine value: Double?, rates: Rates, unit: String? = nil) -> String {
     guard let value else { return "—" }
-    if value >= 1 { return "\(number(value)) 神聖石" }
-    if let rate = await client.exaltedPerDivine {
-      return "\(number(value * rate)) 崇高石"
-    }
-    return "\(number(value)) 神聖石"
+    let unit = unit ?? rates.unit(for: value)
+    return "\(number(rates.amount(value, in: unit))) \(currencyName(unit))"
   }
 
   private func number(_ value: Double) -> String {
@@ -294,10 +348,19 @@ struct PriceView: View {
     }
     if let title = model.listTitle {
       Divider()
-      Text(title).font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
+      VStack(alignment: .leading, spacing: 3) {
+        Text(title).font(.system(size: 12, weight: .medium))
+        if let note = model.listNote {
+          Text(note).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
+        }
+      }
+      .foregroundStyle(.secondary)
       ForEach(model.rows) { row in
-        HStack {
+        HStack(spacing: 6) {
           Text(row.left).monospacedDigit()
+          if let converted = row.converted {
+            Text(converted).font(.system(size: 12)).foregroundStyle(.secondary).monospacedDigit()
+          }
           Spacer()
           Text(row.right).font(.system(size: 11)).foregroundStyle(.secondary)
         }
@@ -562,7 +625,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     await Task.yield()
     present(at: mouse)
     await lookup.value
-    PriceLog.write("shown after \(milliseconds(since: started)) ms, rows \(model.rows.count), price \(model.price ?? "-"), status \(model.status ?? "-")")
+    PriceLog.write("shown after \(milliseconds(since: started)) ms, rows \(model.rows.count), price \(model.price ?? "-"), status \(model.status ?? "-")\(model.listNote.map { ", \($0)" } ?? "")\(model.rows.isEmpty ? "" : ", listings " + model.rows.map(\.left).joined(separator: " / "))")
   }
 
   private func milliseconds(since date: Date) -> Int { Int(-date.timeIntervalSinceNow * 1000) }

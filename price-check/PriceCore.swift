@@ -13,7 +13,20 @@ enum Rarity { case unique, rare, magic, other }
 struct StatLine: Hashable {
   let text: String
   let ids: [String]
-  let value: Double?
+  var value: Double?
+  var implicit = false
+  /// 1 is the best tier. Only known with advanced descriptions.
+  var tier: Int?
+  /// The part of the id that stays the same across explicit, implicit and crafted modifiers.
+  var stat: String { ids.first.map(StatRules.bare) ?? "" }
+}
+
+/// Totals shown at the top of an item, with defences and physical damage raised to 20% quality
+/// because that is how the trade site compares them.
+struct ItemProperties {
+  var physicalDPS = 0.0
+  var elementalDPS = 0.0
+  var defences: [String: Double] = [:]
 }
 
 struct ParsedItem {
@@ -23,6 +36,7 @@ struct ParsedItem {
   var unique: ItemName?
   var base: ItemName?
   var stats: [StatLine] = []
+  var properties = ItemProperties()
   var corrupted = false
   var unidentified = false
   var unidentifiedTier: Int?
@@ -55,6 +69,8 @@ final class ItemDictionary {
   private var bases: [String: ItemName] = [:]
   private var basesByLength: [(key: String, name: ItemName)] = []
   private var statIDs: [String: [String]] = [:]
+  /// For each id, which numbers in the text are the rolled value. Others, like "每10點力量", are fixed.
+  private var rolledSlots: [String: [Bool]] = [:]
 
   init(url: URL) throws {
     let file = try JSONDecoder().decode(File.self, from: Data(contentsOf: url))
@@ -75,6 +91,16 @@ final class ItemDictionary {
     for entry in file.stats where entry.count == 2 {
       let key = Self.statKey(entry[1]).key
       statIDs[key, default: []].append(entry[0])
+      if entry[1].contains("#"), entry[1].contains(where: { $0.isASCII && $0.isNumber }) {
+        let text = replace("\\[(?:[^\\]|]*\\|)?([^\\]]*)\\]", in: entry[1], with: "$1")
+        var slots: [Bool] = []
+        var rest = Substring(text)
+        while let range = rest.range(of: "#|\\d+(?:\\.\\d+)?", options: .regularExpression) {
+          slots.append(rest[range] == "#")
+          rest = rest[range.upperBound...]
+        }
+        rolledSlots[entry[0]] = slots
+      }
     }
   }
 
@@ -101,7 +127,13 @@ final class ItemDictionary {
 
   /// Turns "增加 25(20-30)% 移動速度" and the trade site's "增加#%移動速度" into the same key.
   static func statKey(_ line: String) -> (key: String, value: Double?) {
+    let parsed = statParts(line)
+    return (parsed.key, parsed.numbers.isEmpty ? nil : parsed.numbers.reduce(0, +) / Double(parsed.numbers.count))
+  }
+
+  private static func statParts(_ line: String) -> (key: String, numbers: [Double]) {
     var text = replace("\\[(?:[^\\]|]*\\|)?([^\\]]*)\\]", in: line, with: "$1")
+    text = replace("\\s*[—–-]\\s*(無法變動的值|Unscalable Value)$", in: text, with: "")
     text = replace("\\(-?[\\d.]+\\s*[-–—]\\s*-?[\\d.]+\\)", in: text, with: "")
     text = replace("\\s*[(（](?:部分|implicit|rune|enchant|crafted|fractured|desecrated|augmented|固定|固性|附魔|符文|增幅|工藝|已工藝|破裂|已破裂|褻瀆)[)）]", in: text, with: "")
     var numbers: [Double] = []
@@ -113,8 +145,66 @@ final class ItemDictionary {
     }
     text = replace("[-+]?\\d+(?:\\.\\d+)?", in: text, with: "#")
     text = text.replacingOccurrences(of: "+#", with: "#").filter { !$0.isWhitespace }
-    let value = numbers.isEmpty ? nil : numbers.reduce(0, +) / Double(numbers.count)
-    return (text.lowercased(), value)
+    return (text.lowercased(), numbers)
+  }
+
+  private func matchStat(_ line: String, implicit: Bool, itemClass: String?) -> StatLine? {
+    var (key, numbers) = Self.statParts(line)
+    var ids = statIDs[key]
+    var sign = 1.0
+    if ids == nil {
+      // The trade site stores "減少25%能力值需求" as "增加#%能力值需求" with a negative value.
+      for (a, b) in [("減少", "增加"), ("增加", "減少"), ("更少", "更多"), ("更多", "更少")] where key.contains(a) {
+        if let found = statIDs[key.replacingOccurrences(of: a, with: b)] {
+          key = key.replacingOccurrences(of: a, with: b)
+          ids = found
+          sign = -1
+          break
+        }
+      }
+    }
+    guard let ids else { return nil }
+    let kind = implicit ? "implicit." : "explicit."
+    var matching = ids.filter { $0.hasPrefix(kind) }
+    if matching.isEmpty, !implicit {
+      matching = ids.filter { id in ["fractured.", "crafted.", "desecrated."].contains { id.hasPrefix($0) } }
+    }
+    // Rune, enchantment and pseudo entries never describe a modifier rolled on the item.
+    guard !matching.isEmpty else { return nil }
+    matching = StatRules.resolve(Array(Set(matching)).sorted(), itemClass: itemClass)
+    if let slots = matching.lazy.compactMap({ self.rolledSlots[$0] }).first, slots.count == numbers.count {
+      numbers = zip(numbers, slots).filter(\.1).map(\.0)
+    }
+    let value = numbers.isEmpty ? nil : sign * numbers.reduce(0, +) / Double(numbers.count)
+    return StatLine(text: line, ids: matching, value: value, implicit: implicit)
+  }
+
+  private static func properties(_ lines: [String], corrupted: Bool) -> ItemProperties {
+    var result = ItemProperties()
+    var quality = 0.0, speed = 0.0, physical = 0.0, elemental = 0.0
+    for line in lines {
+      guard let colon = line.firstIndex(where: { $0 == ":" || $0 == "：" }) else { continue }
+      let label = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+      let numbers = statParts(String(line[line.index(after: colon)...])).numbers
+      guard let first = numbers.first else { continue }
+      let average = numbers.reduce(0, +) / Double(numbers.count)
+      switch label {
+      case "品質", "quality": quality = first
+      case "每秒攻擊次數", "attacks per second": speed = first
+      case "物理傷害", "physical damage": physical += average
+      case "元素傷害", "火焰傷害", "冰冷傷害", "閃電傷害", "elemental damage", "fire damage", "cold damage", "lightning damage":
+        elemental += average
+      case "護甲值", "armour": result.defences["ar"] = first
+      case "閃避值", "evasion rating": result.defences["ev"] = first
+      case "能量護盾", "energy shield": result.defences["es"] = first
+      default: break
+      }
+    }
+    let scale = corrupted || quality >= 20 ? 1 : 1.2 / (1 + quality / 100)
+    result.physicalDPS = physical * speed * scale
+    result.elementalDPS = elemental * speed
+    result.defences = result.defences.mapValues { $0 * scale }
+    return result
   }
 
   func parse(_ raw: String) -> ParsedItem? {
@@ -194,15 +284,49 @@ final class ItemDictionary {
       item.unidentifiedTier = line.range(of: "\\d+", options: .regularExpression).flatMap { Int(line[$0]) }
     }
     if item.rarity == .rare || item.rarity == .magic {
+      let levelIndex = sections.firstIndex { $0[0].range(of: "^(物品等級|Item Level|アイテムレベル)\\s*[:：]", options: .regularExpression) != nil }
+      item.properties = Self.properties(Array(sections[1..<(levelIndex ?? sections.count)].joined()), corrupted: item.corrupted)
+      let modSections = Array(sections[((levelIndex ?? 0) + 1)...])
+      let advanced = modSections.joined().contains { $0.hasPrefix("{") }
       // Runes and enchantments can be replaced, so they do not describe the item itself.
-      for line in body where !line.hasPrefix("{") && !line.hasSuffix("(rune)") && !line.hasSuffix("(enchant)") {
-        let parsed = Self.statKey(line)
-        guard let ids = statIDs[parsed.key] else { continue }
-        let kind = line.hasSuffix("(implicit)") ? "implicit." : "explicit."
-        let matching = ids.filter { $0.hasPrefix(kind) }
-        let preferred = matching.isEmpty ? ids : matching
-        let stat = StatLine(text: line, ids: Array(Set(preferred)).sorted(), value: parsed.value)
-        if !item.stats.contains(where: { $0.ids == stat.ids }) { item.stats.append(stat) }
+      let replaceable = { (line: String) in line.hasSuffix("(rune)") || line.hasSuffix("(enchant)") || line.hasSuffix("(added rune)") }
+      // Without advanced descriptions, implicits sit in their own section before the other modifiers.
+      var implicitSection: Int?
+      if !advanced, levelIndex != nil {
+        let filled = modSections.indices.filter { index in
+          modSections[index].contains { !replaceable($0) && !$0.contains(":") && matchStat($0, implicit: false, itemClass: item.itemClass) != nil }
+            || modSections[index].contains { !replaceable($0) && matchStat($0, implicit: true, itemClass: item.itemClass) != nil }
+        }
+        if filled.count >= 2, modSections[filled[0]].allSatisfy({ $0.hasSuffix("(implicit)") || matchStat($0, implicit: true, itemClass: item.itemClass) != nil }) {
+          implicitSection = filled[0]
+        }
+      }
+      for (index, section) in modSections.enumerated() {
+        var implicit = index == implicitSection
+        var skip = false
+        var inModifier = !advanced
+        var tier: Int?
+        for line in section {
+          if line.hasPrefix("{") {
+            let header = line.components(separatedBy: "\"")[0].components(separatedBy: "—")[0].lowercased()
+            implicit = header.contains("固定詞綴") || header.contains("implicit") || header.contains("暗黙")
+            skip = header.contains("附魔") || header.contains("enchant") || header.contains("エンチャント")
+            inModifier = true
+            tier = line.range(of: "(階層|階級|Tier)\\s*[:：]\\s*\\d+", options: .regularExpression)
+              .flatMap { Int(line[$0].filter { $0.isASCII && $0.isNumber }) }
+            continue
+          }
+          guard inModifier, !skip, !replaceable(line) else { continue }
+          guard var stat = matchStat(line, implicit: implicit || line.hasSuffix("(implicit)"), itemClass: item.itemClass) else { continue }
+          stat.tier = tier
+          if let same = item.stats.firstIndex(where: { $0.ids == stat.ids }) {
+            // Two modifiers with the same stat are added together on the trade site.
+            if let old = item.stats[same].value, let new = stat.value { item.stats[same].value = old + new }
+            if let tier { item.stats[same].tier = min(tier, item.stats[same].tier ?? tier) }
+          } else {
+            item.stats.append(stat)
+          }
+        }
       }
     }
     return item
@@ -221,6 +345,8 @@ struct Quote {
   var change: Double?
   var count: Int?
   var variant: String?
+  /// The currency this is traded in most on the currency exchange.
+  var market: String?
 }
 
 struct TradeResult {
@@ -260,8 +386,7 @@ actor PriceClient {
   }
 
   private(set) var league = ""
-  private(set) var exaltedPerDivine: Double?
-  private(set) var chaosPerDivine: Double?
+  private(set) var rates = Rates()
   private var currency: [String: Quote] = [:]
   private var uniques: [Unique] = []
   private var loadedAt: Date?
@@ -286,8 +411,7 @@ actor PriceClient {
     currency = [:]
     uniques = []
     tradeCache = [:]
-    exaltedPerDivine = nil
-    chaosPerDivine = nil
+    rates = Rates()
   }
 
   func leagues() async throws -> [String] {
@@ -318,6 +442,7 @@ actor PriceClient {
     var newCurrency: [String: Quote] = [:]
     var newUniques: [Unique] = []
     var rates: [String: Double] = [:]
+    var values: [String: Double] = [:]
     var succeeded = 0
     var lastError: Error?
     for (path, types) in [("exchange/current/overview", Self.currencyTypes),
@@ -341,6 +466,8 @@ actor PriceClient {
             var quote = Quote(divine: line["primaryValue"] as? Double, change: spark?["totalChange"] as? Double,
                               count: line["listingCount"] as? Int, variant: line["variant"] as? String)
             if let id = line["id"] as? String, let name = idNames[id] {
+              quote.market = line["maxVolumeCurrency"] as? String
+              if type == "Currency", let value = quote.divine, value > 0 { values[id] = value }
               newCurrency[name.lowercased()] = quote
             } else if let name = line["name"] as? String {
               quote.variant = quote.variant ?? line["baseType"] as? String
@@ -359,8 +486,8 @@ actor PriceClient {
     if succeeded == 0 { throw lastError ?? PriceError.server("無法取得參考價。") }
     currency = newCurrency
     uniques = newUniques
-    exaltedPerDivine = rates["exalted"]
-    chaosPerDivine = rates["chaos"]
+    for (id, perDivine) in rates where perDivine > 0 { values[id] = 1 / perDivine }
+    if !values.isEmpty { self.rates = Rates(divine: values) }
     // Retry sooner when some categories failed.
     loadedAt = lastError == nil ? Date() : Date().addingTimeInterval(-3300)
   }
@@ -492,31 +619,258 @@ enum TradeQuery {
     return query
   }
 
-  /// Finds items of the same kind that share most of the modifiers at 80% or more of their value.
-  static func similar(_ item: ParsedItem, relaxed: Bool = false) -> (query: [String: Any], required: Int)? {
+  struct Similar {
+    let query: [String: Any]
+    let summary: String
+  }
+
+  static let loosest = 2
+
+  /// Finds items of the same kind. `looseness` 0 is the closest match; higher levels widen the search.
+  static func similar(_ item: ParsedItem, looseness: Int = 0) -> Similar? {
     guard !item.stats.isEmpty else { return nil }
-    let filters: [[String: Any]] = item.stats.flatMap { stat in
-      stat.ids.map { id in
-        guard let value = stat.value else { return ["id": id] }
-        let bound = (value * 0.8 * 10).rounded() / 10
-        return ["id": id, "value": value < 0 ? ["max": bound] : ["min": bound]]
-      }
-    }
-    let normal = item.stats.count <= 2 ? item.stats.count : Int((Double(item.stats.count) * 0.6).rounded(.up))
-    let required = relaxed ? max(1, normal - 1) : normal
+    let category = item.itemClass.flatMap { categories[$0] }
+    let gear = category.map { $0.hasPrefix("weapon.") || $0.hasPrefix("armour.") || $0.hasPrefix("accessory.") } ?? false
+    let ratio = [0.9, 0.85, 0.8][looseness]
+
     var typeFilters: [String: Any] = ["rarity": ["option": item.rarity == .magic ? "magic" : "rare"]]
-    var query: [String: Any] = [
-      "status": status,
-      "stats": [["type": "count", "value": ["min": required], "filters": filters] as [String: Any]],
-    ]
-    if let category = item.itemClass.flatMap({ categories[$0] }) {
+    var query: [String: Any] = ["status": status]
+    if let category {
       typeFilters["category"] = ["option": category]
     } else if let base = item.base {
       query["type"] = base.en
     } else {
       return nil
     }
-    query["filters"] = ["type_filters": ["filters": typeFilters]]
-    return (query, required)
+    var filters: [String: Any] = ["type_filters": ["filters": typeFilters]]
+
+    var required: [StatLine] = []
+    var optional: [StatLine] = []
+    var equipment: [String: Any] = [:]
+    var notes: [String] = []
+
+    if gear {
+      let explicit = item.stats.filter { !$0.implicit }
+      let has = { (group: Set<String>) in explicit.contains { group.contains($0.stat) } }
+      let total = { (group: [String: Double]) in item.stats.reduce(0.0) { $0 + ($1.value ?? 0) * (group[$1.stat] ?? 0) } }
+      let used = { (group: [String: Double]) in has(Set(group.keys)) }
+      var covered = Set<String>()
+      let pseudo = { (id: String, value: Double, from: Set<String>) in
+        StatLine(text: id, ids: ["pseudo.pseudo_\(id)"], value: value,
+                 tier: explicit.filter { from.contains($0.stat) }.compactMap(\.tier).min())
+      }
+      let limit = { (key: String, value: Double, label: String) in
+        let bound = (value * ratio).rounded(.down)
+        equipment[key] = ["min": bound]
+        notes.append("\(label) ≥ \(Int(bound))")
+      }
+
+      // Weapons and armour are priced by their totals, so the modifiers behind those totals are folded in.
+      let props = item.properties
+      if category!.hasPrefix("weapon."), props.physicalDPS + props.elementalDPS > 0, has(StatRules.weaponDamage) {
+        covered.formUnion(StatRules.weaponDamage)
+        let dps = props.physicalDPS + props.elementalDPS
+        if props.elementalDPS == 0 {
+          limit("pdps", dps, "物理 DPS")
+        } else {
+          limit("dps", dps, "DPS")
+          if props.elementalDPS / dps >= 0.4 { limit("edps", props.elementalDPS, "元素 DPS") }
+        }
+      }
+      if category!.hasPrefix("armour."), !props.defences.isEmpty, has(StatRules.armourDefence) {
+        covered.formUnion(StatRules.armourDefence)
+        // Runes add to the shown defence, so allow a little more room.
+        for (key, label) in [("ar", "護甲"), ("ev", "閃避"), ("es", "能量護盾")] {
+          if let value = props.defences[key] { limit(key, value * 0.95, label) }
+        }
+      }
+
+      if used(StatRules.elementalResistance) {
+        let value = total(StatRules.elementalResistance)
+        if value > 0 {
+          optional.append(pseudo("total_elemental_resistance", value, Set(StatRules.elementalResistance.keys)))
+          covered.formUnion(StatRules.elementalResistance.keys)
+        }
+      }
+      for (id, own, attribute) in [("total_life", "3299347043", StatRules.strength),
+                                   ("total_mana", "1050105434", StatRules.intelligence)] where has([own]) {
+        var group = Dictionary(uniqueKeysWithValues: attribute.map { ($0, 2.0) })
+        group[own] = 1
+        optional.append(pseudo(id, total(group), [own]))
+        covered.insert(own)
+      }
+      for (id, own) in [("total_chaos_resistance", "2923486259"), ("increased_movement_speed", StatRules.movement)] where has([own]) {
+        let stat = pseudo(id, total([own: 1]), [own])
+        if own == StatRules.movement, item.itemClass == "Boots" { required.append(stat) } else { optional.append(stat) }
+        covered.insert(own)
+      }
+      for stat in explicit where !covered.contains(stat.stat) {
+        if StatRules.skillLevels.contains(stat.stat) || StatRules.spirit.contains(stat.stat) {
+          required.append(stat)
+        } else {
+          optional.append(stat)
+        }
+      }
+      let useful = optional.filter { !StatRules.filler.contains($0.stat) }
+      if useful.count + required.count + (equipment.isEmpty ? 0 : 1) >= 2 { optional = useful }
+      // Without this, the one condition allowed to be missing is usually the item's best modifier.
+      if looseness == 0, optional.count >= 2 {
+        let best = optional.filter { ($0.tier ?? 9) <= 2 && !StatRules.attributes.contains($0.stat) }
+          .sorted { ($0.tier!, $0.ids[0].hasPrefix("pseudo.") ? 0 : 1) < ($1.tier!, $1.ids[0].hasPrefix("pseudo.") ? 0 : 1) }
+          .prefix(2)
+        required += best
+        optional.removeAll { best.contains($0) }
+      }
+      if looseness == Self.loosest {
+        optional = required + optional
+        required = []
+      }
+    } else {
+      let explicit = item.stats.filter { !$0.implicit }
+      optional = explicit.isEmpty ? item.stats : explicit
+    }
+    guard !required.isEmpty || !optional.isEmpty || !equipment.isEmpty else { return nil }
+
+    let filter = { (stat: StatLine, id: String) -> [String: Any] in
+      guard let value = stat.value else { return ["id": id] }
+      var bound = (value * ratio * 10).rounded() / 10
+      // One skill level less is a different item.
+      if StatRules.skillLevels.contains(stat.stat) { bound = looseness == 0 ? value : max(1, value - 1) }
+      return ["id": id, "value": value < 0 ? ["max": bound] : ["min": bound]]
+    }
+    var groups: [[String: Any]] = []
+    var all: [[String: Any]] = []
+    for stat in required {
+      let options = stat.ids.map { filter(stat, $0) }
+      if options.count == 1 { all += options } else { groups.append(["type": "count", "value": ["min": 1], "filters": options]) }
+    }
+    if !all.isEmpty { groups.insert(["type": "and", "filters": all], at: 0) }
+
+    let count = optional.count
+    let anchored = !required.isEmpty || !equipment.isEmpty
+    let strict = count >= 3 || (anchored && count == 2) ? count - 1 : count
+    let wider = min(strict, max(anchored ? 1 : 2, Int((Double(count) * 0.5).rounded(.up))))
+    let widest = min(count, max(1, Int((Double(count) * 0.4).rounded(.up))))
+    let needed = [strict, wider, widest][looseness]
+    if count > 0 {
+      groups.append(["type": "count", "value": ["min": needed], "filters": optional.flatMap { stat in stat.ids.map { filter(stat, $0) } }])
+    }
+    if groups.isEmpty { groups = [["type": "and", "filters": [Any]()]] }
+    query["stats"] = groups
+    if !equipment.isEmpty { filters["equipment_filters"] = ["filters": equipment] }
+    query["filters"] = filters
+
+    let conditions = required.count + count
+    if conditions > 0 { notes.append("\(conditions) 項條件中至少 \(required.count + needed) 項") }
+    notes.append("數值達 \(Int(ratio * 100))%")
+    return Similar(query: query, summary: (looseness > 0 ? "已放寬：" : "") + notes.joined(separator: "，"))
   }
+}
+
+enum StatRules {
+  static func bare(_ id: String) -> String {
+    let tail = id.split(separator: ".", maxSplits: 1).last.map(String.init) ?? id
+    return tail.hasPrefix("stat_") ? String(tail.dropFirst(5)) : tail
+  }
+
+  private static func set(_ list: String) -> Set<String> { Set(list.split(separator: ",").map(String.init)) }
+
+  static let movement = "2250533757"
+  static let weaponDamage = set("1509134228,1940865751,709508406,1037193709,3336890334,210067635")
+  static let armourDefence = set("3484657501,53045048,4052037485,763210054,1062208444,124859000,4015621042,2451402625,3321629045,1999113824,3523867985")
+  static let skillLevels = set("9187492,1202301673,2162097452,124131830,1545858329,591105508,2254480358,4226189338,1600707273,239953100,3035140377,599749213,1147690586,2901213448,1078455967,2061237517,2148999925,653358410,805298720,1992191903,67169579,4283407333,493812998,146924886,2339012908")
+  static let spirit = set("3981240776,2704225257,3984865854,1416406066")
+  static let attributes = set("4080418644,3261801346,328541901")
+  static let strength = ["4080418644", "1379411836", "2897413282", "538848803", "1535626285"]
+  static let intelligence = ["328541901", "1379411836", "2897413282", "1535626285", "2300185227"]
+  static let elementalResistance: [String: Double] = [
+    "3372524247": 1, "4220027924": 1, "1671376347": 1, "2901986750": 3,
+    "2915988346": 2, "4277795662": 2, "3441501978": 2, "378817135": 1, "3393628375": 1,
+  ]
+  /// Light radius, attribute requirements, thorns, stun threshold, life and mana on kill or hit, leech, life regeneration.
+  static let filler = set("1263695895,3639275092,2881298780,1993950627,1515531208,915769802,680068163,1368271171,3695891184,821021828,2797971005,55876295,669069897,3325883026")
+
+  private enum Scope { case armour, weapon, only(String) }
+  /// Stats that read the same in Chinese: the first id applies inside the scope, the second elsewhere.
+  private static let pairs: [(Scope, String, String)] = [
+    (.armour, "124859000", "2106365538"), (.armour, "1062208444", "2866361420"),
+    (.armour, "3484657501", "809229260"), (.armour, "53045048", "2144192055"),
+    (.armour, "4052037485", "3489782002"), (.armour, "2481353198", "4147897060"),
+    (.weapon, "691932474", "803737631"), (.weapon, "2897413282", "1379411836"),
+    (.weapon, "210067635", "681332047"), (.weapon, "2375316951", "587431675"),
+    (.weapon, "2933846633", "3146310524"), (.weapon, "791928121", "239367161"),
+    (.weapon, "1519615863", "2174054121"),
+    (.only("Sceptres"), "3984865854", "1416406066"),
+  ]
+  private static let byClass: [String: String] = [
+    "3217704906": "Foci", "2886964002": "Staves", "586295982": "Wands",
+    "2819922232": "Staves", "1727490735": "Wands",
+  ]
+
+  static func resolve(_ ids: [String], itemClass: String?) -> [String] {
+    guard ids.count > 1 else { return ids }
+    // Explicit spirit on equipment always uses this id.
+    if let spirit = ids.first(where: { bare($0) == "3981240776" }) { return [spirit] }
+    guard let itemClass, let category = TradeQuery.categories[itemClass] else { return ids }
+    if let own = ids.first(where: { byClass[bare($0)] == itemClass }) { return [own] }
+    for (scope, inside, outside) in pairs {
+      guard let a = ids.first(where: { bare($0) == inside }), let b = ids.first(where: { bare($0) == outside }) else { continue }
+      switch scope {
+      case .armour: return [category.hasPrefix("armour.") && itemClass != "Quivers" ? a : b]
+      case .weapon: return [category.hasPrefix("weapon.") ? a : b]
+      case .only(let name): return [itemClass == name ? a : b]
+      }
+    }
+    return ids
+  }
+}
+
+/// Exchange rates from poe.ninja, as the value of one unit in divine orbs.
+struct Rates {
+  var divine: [String: Double]
+
+  init(divine: [String: Double] = [:]) {
+    self.divine = divine
+    self.divine["divine"] = 1
+  }
+
+  func value(_ listing: Listing) -> Double? { divine[listing.currency].map { $0 * listing.amount } }
+
+  /// The trade site sorts with its own rates, which can lag behind. Listings in unknown currencies go last.
+  func sorted(_ listings: [Listing]) -> [Listing] {
+    listings.enumerated().sorted { a, b in
+      let x = value(a.element) ?? .infinity, y = value(b.element) ?? .infinity
+      return x == y ? a.offset < b.offset : x < y
+    }.map(\.element)
+  }
+
+  /// Median of the five cheapest listings, so one underpriced listing does not decide the estimate.
+  func estimate(_ listings: [Listing]) -> Double? {
+    let values = listings.compactMap(value).sorted().prefix(5)
+    guard !values.isEmpty else { return nil }
+    return values[values.startIndex + values.count / 2]
+  }
+
+  /// The currency most of the cheapest listings use.
+  func market(_ listings: [Listing]) -> String? {
+    var counts: [String: Int] = [:]
+    let known = listings.prefix(6).map(\.currency).filter { ["exalted", "chaos", "divine"].contains($0) && divine[$0] != nil }
+    for id in known { counts[id, default: 0] += 1 }
+    guard let top = counts.values.max() else { return nil }
+    return known.first { counts[$0] == top }
+  }
+
+  /// Picks the unit to show a price in. The market's own currency wins when the amount reads well in it.
+  func unit(for value: Double, market: String? = nil) -> String {
+    if let market, ["exalted", "chaos", "divine"].contains(market), let rate = divine[market] {
+      let amount = value / rate
+      if amount >= 0.8, market == "divine" || value < 1.5 { return market }
+    }
+    if value >= 1 { return "divine" }
+    // Chaos is only worth using as a middle unit when it is clearly worth more than an exalted orb.
+    if let chaos = divine["chaos"], let exalted = divine["exalted"], chaos >= exalted * 4, value >= chaos * 2 { return "chaos" }
+    return divine["exalted"] != nil ? "exalted" : "divine"
+  }
+
+  func amount(_ value: Double, in unit: String) -> Double { value / (divine[unit] ?? 1) }
 }

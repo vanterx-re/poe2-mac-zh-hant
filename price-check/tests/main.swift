@@ -106,6 +106,124 @@ check("rare the character cannot equip", unusableRare?.title == "蒼穹 足跡" 
 let unusableEnglish = dictionary.parse("Item Class: Helmets\nRarity: Unique\nYou cannot use this item. Its stats will be ignored\n--------\nGoldrim\nFelt Cap\n--------\n")
 check("English unusable notice", unusableEnglish?.unique?.en == "Goldrim")
 
+// MARK: Rare search
+
+func json(_ search: TradeQuery.Similar?) -> String {
+  guard let search, let data = try? JSONSerialization.data(withJSONObject: search.query, options: [.sortedKeys]) else { return "" }
+  return String(decoding: data, as: UTF8.self)
+}
+func gear(_ itemClass: String, _ body: String) -> ParsedItem? {
+  dictionary.parse("物品種類: \(itemClass)\n稀有度: 稀有\n測試\n測試\n--------\n\(body)")
+}
+
+let rareBow = dictionary.parse("""
+物品種類: 弓
+稀有度: 稀有
+顱祭 雷鳴
+毀滅者之弓
+--------
+品質: +20% (augmented)
+物理傷害: 240 到 468 (augmented)
+暴擊率: 7.85% (augmented)
+每秒攻擊次數: 1.15
+--------
+需求: 等級 78, 122 (augmented) 敏捷
+--------
+插槽: S S 
+--------
+物品等級: 80
+--------
+弓的攻擊額外發射1支箭矢 (rune)
+弓攻擊擁有+50%滿溢機率發射一個額外投射物 (rune)
+--------
+{ 固定詞綴 }
+弓雨技能發射的投射物數量增加50%
+--------
+{ 前綴 "征服者的"(階層：3) — 傷害,物理,攻擊 }
+增加61(55-64)%物理傷害
++129(124-149)命中值
+{ 已褻瀆 前綴 "殘酷的"(階層：3) — 傷害,物理,攻擊 }
+增加137(135-154)%物理傷害
+{ 已工藝 前綴 "鋒利的"(階層：3) — 傷害,物理,攻擊 }
+附加18(16-24)至40(28-42)物理傷害
+{ 已破裂 後綴 "奪位之"(階層：1) — 攻擊,暴擊 }
+增加57(57-66)%暴擊率
+{ 已破裂 後綴 "絕望之"(階層：1) — 魔力,物理,攻擊 }
+以8.31(8-8.9)%物理傷害偷取魔力
+{ 已破裂 後綴 "長才之"(階層：3) }
+減少25%能力值需求
+--------
+破裂之物
+""")
+check("same stat from two modifiers is added", rareBow?.stats.first { $0.stat == "1509134228" }?.value == 198)
+check("reduced wording becomes a negative value", rareBow?.stats.first { $0.stat == "3639275092" }?.value == -25)
+check("local crit on weapons", rareBow?.stats.contains { $0.ids == ["explicit.stat_2375316951"] } == true)
+check("global crit on gloves", gear("手套", "增加15%暴擊率")?.stats.first?.ids == ["explicit.stat_587431675"])
+check("local evasion on boots", boots?.stats[1].ids == ["explicit.stat_124859000"])
+check("global evasion on rings", gear("戒指", "增加20%閃避值")?.stats.first?.ids == ["explicit.stat_2106365538"])
+check("fixed numbers are not averaged in", gear("胸甲", "每10點力量，增加4%武器傷害")?.stats.first?.value == 4)
+check("unscalable suffix", gear("戒指", "增加30%移動速度 — 無法變動的值")?.stats.count == 1)
+
+let bowSearch = json(rareBow.flatMap { TradeQuery.similar($0) })
+check("weapon searched by DPS", bowSearch.contains("\"pdps\":{\"min\":366}") && !bowSearch.contains("1509134228"))
+check("implicit and filler left out", !bowSearch.contains("implicit.") && !bowSearch.contains("669069897"))
+let bootSearch = json(boots.flatMap { TradeQuery.similar($0) })
+check("boots keep movement speed and defence", bootSearch.contains("pseudo_increased_movement_speed") && bootSearch.contains("\"ev\""))
+check("best modifier required", bootSearch.range(of: "pseudo_total_life[^\\]]*\\],\"type\":\"and\"", options: .regularExpression) != nil)
+check("defences compared at 20% quality", gear("鞋子", "閃避值: 100\n--------\n物品等級: 80\n--------\n增加50%閃避值")?.properties.defences["ev"] == 120)
+
+let ring = dictionary.parse("""
+物品種類: 戒指
+稀有度: 稀有
+怒火 寶戒
+鍛鐵戒指
+--------
+需求: 等級 52
+--------
+物品等級: 77
+--------
+{ 固定詞綴 — 傷害,物理,攻擊 }
+攻擊附加1至4物理傷害
+--------
+{ 前綴 "陽剛的"(階層：1) — 生命 }
++124(120-139)最大生命
+{ 前綴 "冰河的"(階層：3) — 傷害,元素,冰冷,攻擊 }
+攻擊附加15(14-15)至22(22-24)冰冷傷害
+{ 前綴 "鍛煉的"(階層：2) — 傷害,物理,攻擊 }
+攻擊附加15(10-15)至26(18-26)物理傷害
+{ 已破裂 後綴 "鮮血之"(階層：1) }
+位於你風暴中的敵人會-23(-25--15)%全元素抗性
+{ 後綴 "積雨雲之"(階層：5) — 元素,閃電,抗性 }
++24(21-25)%閃電抗性
+{ 後綴 "多彩之"(階層：2) — 元素,火焰,冰冷,閃電,抗性 }
++12(12-14)%全元素抗性
+--------
+破裂之物
+""")
+check("implicit does not replace the explicit stat", ring?.stats.first { $0.ids == ["explicit.stat_3032590688"] }?.value == 20.5)
+check("resistances merged", json(ring.flatMap { TradeQuery.similar($0) }).contains("\"id\":\"pseudo.pseudo_total_elemental_resistance\",\"value\":{\"min\":54}"))
+let plain = gear("戒指", "物品等級: 80\n--------\n攻擊附加1至4物理傷害\n--------\n+80最大生命\n+30%火焰抗性")
+check("implicit section without advanced text", plain?.stats.map(\.implicit) == [true, false, false])
+let enchanted = gear("項鍊", "物品等級: 80\n--------\n{ 附魔 }\n+20最大生命\n--------\n{ 前綴 \"x\"(階層：3) }\n+80最大生命")
+check("enchantment header skipped", enchanted?.stats.map(\.value) == [80])
+check("skill level kept exact", json(gear("十字弓", "+5全部投射物技能等級\n增加90%攻擊元素傷害").flatMap { TradeQuery.similar($0) }).contains("\"min\":5}"))
+check("looser searches exist", (0...TradeQuery.loosest).allSatisfy { level in boots.flatMap { TradeQuery.similar($0, looseness: level) } != nil })
+
+// MARK: Currency
+
+let rates = Rates(divine: ["exalted": 1 / 372.8, "chaos": 1 / 16.4])
+func listing(_ amount: Double, _ currency: String) -> Listing { Listing(id: "\(Int(amount))\(currency)", amount: amount, currency: currency, indexed: nil) }
+let mixedPrices = [listing(1, "unknown"), listing(11, "chaos"), listing(200, "exalted"), listing(1, "divine"), listing(10, "exalted")]
+check("listings sorted by value", rates.sorted(mixedPrices).map(\.id) == ["10exalted", "200exalted", "11chaos", "1divine", "1unknown"])
+check("conversion", abs(rates.amount(rates.value(listing(1, "chaos"))!, in: "exalted") - 22.73) < 0.01)
+check("default units", rates.unit(for: 10 / 372.8) == "exalted" && rates.unit(for: 5 / 16.4) == "chaos" && rates.unit(for: 2) == "divine")
+check("market currency preferred", rates.unit(for: 1.2 / 16.4, market: "chaos") == "chaos" && rates.unit(for: 0.4 / 16.4, market: "chaos") == "exalted")
+let cheap = [listing(1, "exalted"), listing(5, "chaos"), listing(6, "chaos"), listing(6, "chaos"), listing(7, "chaos")]
+check("market majority", rates.market(cheap) == "chaos")
+check("estimate ignores one cheap listing", rates.estimate(cheap) == rates.value(listing(6, "chaos")))
+check("without rates", Rates().unit(for: 0.5) == "divine" && Rates().estimate([listing(3, "exalted")]) == nil)
+
+
 if CommandLine.arguments.contains("--live") {
   let client = PriceClient()
   let leagues = try await client.leagues()
