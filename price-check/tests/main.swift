@@ -236,6 +236,25 @@ let unchanged = boots.flatMap { TradeQuery.similar($0) }.flatMap { auto in
 check("unchanged selection repeats the automatic search", unchanged == true)
 check("custom search needs a condition", boots.flatMap { TradeQuery.custom($0, conditions: [], looseness: 0) } == nil)
 
+// MARK: Long press
+
+let t0 = Date(timeIntervalSince1970: 0)
+var hold = CopyHold()
+_ = hold.update(down: true, now: t0)
+check("first copy is new", !hold.isRepeat("a", now: t0))
+check("short hold does nothing", !hold.update(down: true, now: t0 + 0.5))
+check("repeat ignored during hold", hold.isRepeat("a", now: t0 + 0.6))
+check("long press fires after one second", hold.update(down: true, now: t0 + 1))
+check("long press fires once", !hold.update(down: true, now: t0 + 2) && hold.isRepeat("a", now: t0 + 2))
+_ = hold.update(down: false, now: t0 + 3)
+_ = hold.update(down: true, now: t0 + 4)
+check("no long press without a copy", !hold.update(down: true, now: t0 + 6))
+check("next press copies again", !hold.isRepeat("a", now: t0 + 6))
+_ = hold.update(down: false, now: t0 + 7)
+_ = hold.isRepeat("b", now: t0 + 8)
+_ = hold.update(down: true, now: t0 + 8.03)
+check("copy seen before the key still counts", hold.isRepeat("b", now: t0 + 8.5) && hold.update(down: true, now: t0 + 9.1))
+
 // MARK: Currency
 
 let rates = Rates(divine: ["exalted": 1 / 372.8, "chaos": 1 / 16.4])

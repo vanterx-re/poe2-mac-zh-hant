@@ -53,6 +53,7 @@ final class PriceModel: ObservableObject {
   @Published var focusSearch = 0
   @Published var conditions: [TradeQuery.Condition] = []
   @Published var showAdvanced = false
+  private var wantsAdvanced = false
   @Published var allowSlack = false
   private(set) var slack = 0
   private var searched: (item: ParsedItem, looseness: Int)?
@@ -67,7 +68,12 @@ final class PriceModel: ObservableObject {
     generation += 1
     title = ""; subtitle = ""; price = nil; equivalent = nil; priceNote = nil; change = nil
     listTitle = nil; listNote = nil; rows = []; status = nil; loading = false; page = nil; query = ""
-    conditions = []; showAdvanced = false; searched = nil; slack = 0; allowSlack = false
+    conditions = []; showAdvanced = false; wantsAdvanced = false; searched = nil; slack = 0; allowSlack = false
+  }
+
+  /// Opens the advanced section now, or once the running lookup has produced it.
+  func openAdvanced() {
+    if !conditions.isEmpty { showAdvanced = true } else if loading { wantsAdvanced = true }
   }
 
   func toggle(_ id: String) {
@@ -213,6 +219,7 @@ final class PriceModel: ObservableObject {
       conditions = automatic.conditions
       slack = automatic.slack
       allowSlack = slack > 0
+      showAdvanced = wantsAdvanced && !conditions.isEmpty
     }
     if price == nil, rows.isEmpty, status == nil, problems.isEmpty { status = "查不到這個物品的價格。" }
     if !problems.isEmpty { status = problems.joined(separator: "\n") }
@@ -562,6 +569,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   private var clipboardCount = 0
   private var lastTick = Date()
   private var copyKeyDown = false
+  private var hold = CopyHold()
   private var pendingCopy: (pressed: Date, control: Bool)?
   private var activity: NSObjectProtocol?
 
@@ -724,6 +732,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
       clipboardTimer?.invalidate()
       clipboardTimer = nil
       pendingCopy = nil
+      hold = CopyHold()
       if let activity { ProcessInfo.processInfo.endActivity(activity) }
       activity = nil
     } else if clipboardTimer == nil {
@@ -748,13 +757,23 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let pasteboard = NSPasteboard.general
     let count = pasteboard.changeCount
     checkCopyKey(copied: count != clipboardCount)
+    if hold.update(down: holdingCopy, now: Date()) {
+      PriceLog.write("Control+C long press detected")
+      model.openAdvanced()
+    }
     // The new text can arrive a moment after the count changes, so try again on the next tick.
     guard count != clipboardCount, let text = pasteboard.string(forType: .string) else { return }
     clipboardCount = count
     let item = model.dictionary.parse(text).flatMap { $0.fromGame ? $0 : nil }
+    // Holding the keys can make the game copy the same item again.
+    if item != nil, hold.isRepeat(text, now: Date()) { return }
     log(text, item)
     guard let item else { return }
     Task { await display(item, at: NSEvent.mouseLocation, started: Date()) }
+  }
+
+  private var holdingCopy: Bool {
+    copyKeyDown && !panel.isKeyWindow && CGEventSource.flagsState(.combinedSessionState).contains(.maskControl)
   }
 
   /// Says so when the copy shortcut was pressed but the game copied nothing.

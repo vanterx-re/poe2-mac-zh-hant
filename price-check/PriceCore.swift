@@ -983,3 +983,40 @@ struct Rates {
 
   func amount(_ value: Double, in unit: String) -> Double { value / (divine[unit] ?? 1) }
 }
+
+/// Tracks one hold of ⌃C. Fed by polling the key state.
+struct CopyHold {
+  static let duration: TimeInterval = 1
+  private var pressedAt: Date?
+  private var copied: String?
+  private var fired = false
+  /// A copy seen just before the key was seen down.
+  private var early: (text: String, at: Date)?
+
+  /// Returns true once per hold, when the keys have been down long enough after a copy.
+  mutating func update(down: Bool, now: Date) -> Bool {
+    guard down else {
+      pressedAt = nil; copied = nil; fired = false
+      return false
+    }
+    if pressedAt == nil {
+      pressedAt = now
+      if let early, now.timeIntervalSince(early.at) < 0.3 { copied = early.text }
+      early = nil
+    }
+    guard !fired, copied != nil, let pressedAt, now.timeIntervalSince(pressedAt) >= Self.duration else { return false }
+    fired = true
+    return true
+  }
+
+  /// Records a copied item. Returns true when it only repeats the item copied during this same hold.
+  mutating func isRepeat(_ text: String, now: Date) -> Bool {
+    guard pressedAt != nil else {
+      early = (text, now)
+      return false
+    }
+    if copied == text { return true }
+    copied = text
+    return false
+  }
+}
