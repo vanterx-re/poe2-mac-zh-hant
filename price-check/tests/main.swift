@@ -213,7 +213,7 @@ check("looser searches exist", (0...TradeQuery.loosest).allSatisfy { level in bo
 
 let choices = boots.flatMap { TradeQuery.similar($0) }?.conditions ?? []
 check("automatic conditions pre-checked", choices.filter(\.selected).count == 6 && choices.first?.property == "ev")
-check("skipped modifier offered unchecked", choices.filter { !$0.selected }.map(\.label) == ["增加76%閃避值", "+36%冰冷抗性"])
+check("skipped modifier offered unchecked", choices.filter { !$0.selected }.map(\.label) == ["增加76%閃避值", "+36%冰冷抗性", "增加5%移動速度（符文）"])
 check("condition ids unique", [rareBow, ring, boots].allSatisfy { item in
   let ids = item.flatMap { TradeQuery.similar($0) }?.conditions.map(\.id) ?? []
   return !ids.isEmpty && Set(ids).count == ids.count
@@ -430,6 +430,59 @@ check("multi-line, enchant, sockets and corrupted", extra.choices.map(\.id) == [
   && searchAll(extra).contains("\"rune_sockets\":{\"min\":1}") && searchAll(extra).contains("\"corrupted\":{\"option\":\"true\"}"))
 check("no conditions for unidentified or typed uniques", unidentified.map(TradeQuery.uniqueConditions)?.isEmpty == true
   && dictionary.parse("金縷帽").map(TradeQuery.uniqueConditions)?.isEmpty == true)
+
+// MARK: Runes
+
+let bowRunes = rareBow.flatMap { TradeQuery.similar($0) }?.conditions.filter { $0.id.hasPrefix("rune.") } ?? []
+check("weapon runes offered unchecked", bowRunes.map(\.id) == ["rune.stat_3885405204", "rune.stat_2463230181"]
+  && bowRunes.allSatisfy { !$0.selected } && bowRunes.first?.label == "弓的攻擊額外發射1支箭矢（符文）" && !bowSearch.contains("rune."))
+let runePicked = (rareBow.flatMap { TradeQuery.similar($0) }?.conditions ?? []).map { choice -> TradeQuery.Condition in
+  var choice = choice
+  if choice.id.hasPrefix("rune.") { choice.selected = true }
+  return choice
+}
+let runeSearch = json(rareBow.flatMap { TradeQuery.custom($0, conditions: runePicked, looseness: 0, slack: 1) })
+check("chosen rune required even with slack", runeSearch.range(of: "rune.stat_2463230181[^\\]]*\\],\"type\":\"and\"", options: .regularExpression) != nil
+  && runeSearch.contains("\"id\":\"rune.stat_3885405204\",\"value\":{\"min\":1}"))
+let damageRune = gear("弓", "物理傷害: 100 到 200\n每秒攻擊次數: 1.2\n--------\n物品等級: 80\n--------\n增加20%物理傷害 (rune)\n--------\n增加100%物理傷害\n+100命中值")
+let damageSearch = damageRune.flatMap { TradeQuery.similar($0) }
+check("rune damage counted only in DPS", json(damageSearch).contains("pdps") && !json(damageSearch).contains("rune.")
+  && damageSearch?.conditions.contains { $0.id == "rune.stat_1509134228" && !$0.selected } == true
+  && damageRune?.stats.first?.value == 100)
+let resistRune = gear("胸甲", "物品等級: 80\n--------\n+18%冰冷抗性 (rune)\n--------\n+30%火焰抗性\n+80最大生命")
+check("rune resistance stays out of the total", json(resistRune.flatMap { TradeQuery.similar($0) }).contains("\"pseudo.pseudo_total_elemental_resistance\",\"value\":{\"min\":27}"))
+let boundRune = gear("頭部", "物品等級: 80\n--------\n渡鴉所觸 (rune)\n--------\n+100命中值\n增加20%暴擊率")
+check("valuable bound rune pre-selected", (0...TradeQuery.loosest).allSatisfy { level in
+  let search = boundRune.flatMap { TradeQuery.similar($0, looseness: level) }
+  return json(search).contains("rune.stat_3198163869") && search?.conditions.first { $0.id == "rune.stat_3198163869" }?.selected == true
+})
+let magicRune = dictionary.parse("物品種類: 弓\n稀有度: 魔法\n毀滅者之弓\n--------\n物品等級: 80\n--------\n弓的攻擊額外發射1支箭矢 (rune)\n--------\n+100命中值")
+check("magic item runes", magicRune.flatMap { TradeQuery.similar($0) }?.conditions.contains { $0.id == "rune.stat_3885405204" } == true)
+let uniqueRune = uniqueChoices("物品種類: 頭部\n稀有度: 傳奇\n血之代價\n兇猛巨盔\n--------\n物品等級: 80\n--------\n渡鴉所觸 (rune)\n")
+check("unique runes offered unchecked", uniqueRune.choices.first.map { $0.id == "rune.stat_3198163869" && !$0.selected } == true
+  && searchAll(uniqueRune).contains("rune.stat_3198163869"))
+check("multi-line rune", gear("手套", "物品等級: 80\n--------\n移動速度的增減同時套用到 (rune)\n能量護盾充能率 (rune)")?.runes.first?.stat == "4282982513")
+check("fixed rune numbers are no limit", gear("手套", "物品等級: 80\n--------\n每1力量+1護甲值 (rune)")?.runes.map(\.value) == [nil])
+
+// MARK: Remembered slack
+
+for level in 0...TradeQuery.loosest {
+  let strict = boots.flatMap { TradeQuery.similar($0, looseness: level, allowSlack: false) }
+  let loose = boots.flatMap { TradeQuery.similar($0, looseness: level) }
+  check("strict search requires everything at level \(level)", !json(strict).contains("\"count\"") && json(strict).contains("\"and\"")
+    && strict?.summary.contains("全部符合") == true && (strict?.slack ?? 0) > 0
+    && strict?.conditions.filter(\.selected).map(\.id) == loose?.conditions.filter(\.selected).map(\.id))
+  check("strict search matches the custom search at level \(level)",
+        strict.flatMap { TradeQuery.custom(boots!, conditions: $0.conditions, looseness: level) }.map { json($0) == json(strict) } == true)
+}
+let suite = "poe2-price-check-tests-\(UUID().uuidString)"
+let store = UserDefaults(suiteName: suite)!
+check("slack allowed by default", SlackPreference(defaults: store).allowed)
+SlackPreference(defaults: store).allowed = false
+check("slack off remembered", !SlackPreference(defaults: UserDefaults(suiteName: suite)!).allowed)
+SlackPreference(defaults: store).allowed = true
+check("slack on remembered", SlackPreference(defaults: UserDefaults(suiteName: suite)!).allowed)
+store.removePersistentDomain(forName: suite)
 
 // MARK: Edited limits
 

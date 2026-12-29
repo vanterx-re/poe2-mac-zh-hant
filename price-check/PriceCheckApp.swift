@@ -54,7 +54,12 @@ final class PriceModel: ObservableObject {
   @Published var conditions: [TradeQuery.Condition] = []
   @Published var showAdvanced = false
   private var wantsAdvanced = false
-  @Published var allowSlack = false
+  private let slackPreference = SlackPreference()
+  @Published private(set) var allowSlack = SlackPreference().allowed
+  func toggleSlack() {
+    allowSlack.toggle()
+    slackPreference.allowed = allowSlack
+  }
   private(set) var slack = 0
   private var searched: (item: ParsedItem, looseness: Int)?
 
@@ -68,7 +73,7 @@ final class PriceModel: ObservableObject {
     generation += 1
     title = ""; subtitle = ""; price = nil; equivalent = nil; priceNote = nil; change = nil
     listTitle = nil; listNote = nil; rows = []; status = nil; loading = false; page = nil; query = ""
-    conditions = []; showAdvanced = false; wantsAdvanced = false; searched = nil; slack = 0; allowSlack = false
+    conditions = []; showAdvanced = false; wantsAdvanced = false; searched = nil; slack = 0
   }
 
   /// Opens the advanced section now, or once the running lookup has produced it.
@@ -147,6 +152,7 @@ final class PriceModel: ObservableObject {
     var reference: Quote?
     var isSimilar = false
     var automatic: TradeQuery.Similar?
+    let allowSlack = self.allowSlack
     if let unique = item.unique {
       let known = dictionary.uniqueBases[unique.en] ?? []
       let base = item.base?.en ?? (known.count == 1 ? known[0] : nil)
@@ -169,7 +175,7 @@ final class PriceModel: ObservableObject {
       query = search
       listTitle = "未鑑定同款最低價" + (item.unidentifiedTier.map { "（階級 \($0) 以上）" } ?? "")
     } else if item.rarity == .rare || (item.rarity == .magic && !item.stats.isEmpty) {
-      if let similar = TradeQuery.similar(item) {
+      if let similar = TradeQuery.similar(item, allowSlack: allowSlack) {
         query = similar.query
         isSimilar = true
         automatic = similar
@@ -198,7 +204,7 @@ final class PriceModel: ObservableObject {
         while isSimilar, result.listings.count < 3, level < TradeQuery.loosest {
           level += 1
           guard current == generation else { return }
-          guard let wider = TradeQuery.similar(item, looseness: level) else { break }
+          guard let wider = TradeQuery.similar(item, looseness: level, allowSlack: allowSlack) else { break }
           let found: TradeResult
           do { found = try await client.trade(wider.query) } catch {
             if result.listings.isEmpty { throw error }
@@ -213,6 +219,9 @@ final class PriceModel: ObservableObject {
         }
         guard current == generation else { return }
         present(result, rates: rates, reference: reference, isSimilar: isSimilar)
+        if result.listings.isEmpty, !allowSlack, (automatic?.slack ?? 0) > 0 {
+          status = "找不到全部條件都符合的上架物品。可在「進階」取消部分條件，或重新勾選「允許少符合」。"
+        }
       } catch is CancellationError {
       } catch {
         guard current == generation else { return }
@@ -232,7 +241,6 @@ final class PriceModel: ObservableObject {
       searched = (item, automatic.looseness)
       conditions = automatic.conditions
       slack = automatic.slack
-      allowSlack = slack > 0
       showAdvanced = wantsAdvanced && !conditions.isEmpty
       if showAdvanced { PriceLog.write("advanced section opened after lookup") }
     }
@@ -501,7 +509,7 @@ struct PriceView: View {
           conditionList
         }
         if model.slack > 0 {
-          Button { model.allowSlack.toggle() } label: {
+          Button { model.toggleSlack() } label: {
             HStack(spacing: 7) {
               checkbox(model.allowSlack)
               Text("允許少符合 \(model.slack) 項詞綴").foregroundStyle(.secondary)
