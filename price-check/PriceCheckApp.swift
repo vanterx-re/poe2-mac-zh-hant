@@ -1,5 +1,4 @@
 import AppKit
-import ApplicationServices
 import Carbon
 import SwiftUI
 
@@ -9,15 +8,6 @@ private let launcherBundleID = "local.poe2.zh-hant.launcher"
 private func isGame(_ app: NSRunningApplication?) -> Bool {
   guard let app, !app.isTerminated else { return false }
   return app.bundleIdentifier == gameBundleID || app.executableURL?.lastPathComponent == "Path of Exile 2"
-}
-
-@MainActor
-private func canSendKeys() -> Bool {
-  if #available(macOS 27.3, *) {
-    let key = kAXTrustedCheckOptionTargetBundleIdentifier as String
-    return AXIsProcessTrustedWithOptions([key: gameBundleID] as CFDictionary)
-  }
-  return AXIsProcessTrusted()
 }
 
 /// A small local log for finding out why an item was not recognised.
@@ -56,7 +46,6 @@ final class PriceModel: ObservableObject {
   @Published var rows: [Row] = []
   @Published var status: String?
   @Published var loading = false
-  @Published var needsPermission = false
   @Published var page: URL?
   @Published var query = ""
   @Published var focusSearch = 0
@@ -70,7 +59,7 @@ final class PriceModel: ObservableObject {
   func reset() {
     generation += 1
     title = ""; subtitle = ""; price = nil; equivalent = nil; priceNote = nil; change = nil
-    listTitle = nil; rows = []; status = nil; loading = false; needsPermission = false; page = nil; query = ""
+    listTitle = nil; rows = []; status = nil; loading = false; page = nil; query = ""
   }
 
   func select(_ name: ItemName) {
@@ -223,7 +212,6 @@ struct PriceView: View {
   @ObservedObject var model: PriceModel
   let close: () -> Void
   let layout: () -> Void
-  let permission: () -> Void
   @FocusState private var searching: Bool
 
   private let gold = Color(red: 0.91, green: 0.78, blue: 0.51)
@@ -324,9 +312,6 @@ struct PriceView: View {
     if let status = model.status {
       Text(status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
-    if model.needsPermission {
-      Button("設定權限…", action: permission)
-    }
     if let page = model.page {
       Button("在瀏覽器開啟官方市集") { NSWorkspace.shared.open(page) }
         .controlSize(.small)
@@ -350,8 +335,6 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   private var statusItem: NSStatusItem!
   private var handler: EventHandlerRef?
   private var escapeKey: EventHotKeyRef?
-  private var priceKey: EventHotKeyRef?
-  private var sendingCopy = false
   private var hideTimer: Timer?
   private var leagues: [String] = []
   private var anchor = NSPoint.zero
@@ -381,7 +364,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let center = NSWorkspace.shared.notificationCenter
     center.addObserver(self, selector: #selector(frontAppChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
     frontAppChanged()
-    PriceLog.write("started, permission \(canSendKeys())")
+    PriceLog.write("started")
     if CommandLine.arguments.contains("--from-launcher") {
       center.addObserver(self, selector: #selector(appTerminated), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
     }
@@ -447,7 +430,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   func menuNeedsUpdate(_ menu: NSMenu) {
     menu.removeAllItems()
-    let hint = NSMenuItem(title: "遊戲中指著物品按 ⌥ Option + C", action: nil, keyEquivalent: "")
+    let hint = NSMenuItem(title: "遊戲中指著物品按 ⌃ Control + C", action: nil, keyEquivalent: "")
     hint.isEnabled = false
     menu.addItem(hint)
     menu.addItem(item("搜尋物品價格…", #selector(openSearch)))
@@ -466,7 +449,6 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     menu.addItem(league)
 
     menu.addItem(.separator())
-    if !canSendKeys() { menu.addItem(item("設定權限…", #selector(showPermissionGuide))) }
     menu.addItem(item("關閉查價", #selector(turnOff)))
   }
 
@@ -480,15 +462,10 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   private func installHandler() {
     var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-    InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
-      var id = EventHotKeyID()
-      GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
-                        nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-      let pressed = id.id
+    InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
       DispatchQueue.main.async {
         MainActor.assumeIsolated {
-          if pressed == 1 { PriceCheckController.shared?.copyHoveredItem() }
-          else { PriceCheckController.shared?.hide() }
+          PriceCheckController.shared?.hide()
         }
       }
       return noErr
@@ -507,18 +484,8 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     key = nil
   }
 
-  /// The shortcuts exist only while the game is in front, so other apps keep them.
   @objc private func frontAppChanged() {
-    let inGame = isGame(NSWorkspace.shared.frontmostApplication)
-    if inGame, priceKey == nil {
-      priceKey = register(kVK_ANSI_C, optionKey, id: 1)
-      statusItem.button?.title = priceKey == nil ? "價!" : "價"
-      statusItem.button?.toolTip = priceKey == nil ? "⌥ Option + C 已被其他程式使用" : "PoE2 查價"
-      if priceKey == nil { PriceLog.write("Option+C could not be registered") }
-    } else if !inGame {
-      release(&priceKey)
-    }
-    watchClipboard(inGame)
+    watchClipboard(isGame(NSWorkspace.shared.frontmostApplication))
     updateEscape()
   }
 
@@ -530,77 +497,8 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   // MARK: Price check
 
-  /// Sends the game its own copy shortcut. The clipboard check then shows the price.
-  /// Control also switches the skill bar in the game, so players may not be able to press ⌃C themselves.
-  private func copyHoveredItem() {
-    guard !sendingCopy, let game = NSWorkspace.shared.frontmostApplication, isGame(game) else { return }
-    guard canSendKeys() else {
-      PriceLog.write("Option+C pressed, no permission")
-      model.reset()
-      model.needsPermission = true
-      model.status = "使用 ⌥ Option + C 需要先設定權限。"
-      present(at: NSEvent.mouseLocation)
-      return
-    }
-    // The game ignores keys while the search field has the keyboard.
-    if panel.isKeyWindow { hide() }
-    sendingCopy = true
-    pendingCopy = nil
-    let started = Date()
-    Task {
-      defer { sendingCopy = false }
-      for attempt in 1...3 {
-        if attempt > 1 { await waitForModifiers() }
-        let before = NSPasteboard.general.changeCount
-        guard await sendCopy(to: game) else { return }
-        let deadline = Date().addingTimeInterval(0.3)
-        while Date() < deadline {
-          if NSPasteboard.general.changeCount != before {
-            PriceLog.write("Option+C copied on attempt \(attempt) after \(milliseconds(since: started)) ms")
-            return
-          }
-          try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-      }
-      PriceLog.write("Option+C pressed, game copied nothing after \(milliseconds(since: started)) ms")
-      guard isGame(NSWorkspace.shared.frontmostApplication) else { return }
-      model.reset()
-      model.status = "遊戲沒有複製到物品。請確認滑鼠停在物品上，再按一次 ⌥ Option + C。"
-      present(at: NSEvent.mouseLocation)
-    }
-  }
-
-  private func waitForModifiers() async {
-    let modifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
-    let deadline = Date().addingTimeInterval(0.6)
-    while Date() < deadline, !CGEventSource.flagsState(.combinedSessionState).intersection(modifiers).isEmpty {
-      try? await Task.sleep(nanoseconds: 10_000_000)
-    }
-  }
-
-  private func sendCopy(to game: NSRunningApplication) async -> Bool {
-    let source = CGEventSource(stateID: .privateState)
-    guard NSWorkspace.shared.frontmostApplication?.processIdentifier == game.processIdentifier,
-          let controlDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Control), keyDown: true),
-          let down = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
-          let up = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false),
-          let controlUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Control), keyDown: false) else {
-      return false
-    }
-    for event in [controlDown, down, up] { event.flags = .maskControl }
-    controlUp.flags = []
-    // App-specific permission only allows events sent directly to the approved game.
-    let direct = !CGPreflightPostEventAccess()
-    // The gaps let the game see each key in a separate frame.
-    for (event, pause) in [(controlDown, 25), (down, 50), (up, 10), (controlUp, 0)] {
-      if direct { event.postToPid(game.processIdentifier) } else { event.post(tap: .cghidEventTap) }
-      if pause > 0 { try? await Task.sleep(nanoseconds: UInt64(pause) * 1_000_000) }
-    }
-    return true
-  }
-
-  /// Shows the price when an item is copied, by ⌥C or by the game's own ⌃C.
-  /// The game's own shortcut needs no permission.
+  /// Shows the price when the player copies an item with the game's own ⌃C.
+  /// This needs no permission.
   private func watchClipboard(_ inGame: Bool) {
     if !inGame {
       clipboardTimer?.invalidate()
@@ -611,7 +509,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     } else if clipboardTimer == nil {
       // Without this, macOS slows the timers of a background app and copies are noticed seconds late.
       activity = ProcessInfo.processInfo.beginActivity(
-        options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical], reason: "Watching for copied items")
+        options: .userInitiatedAllowingIdleSystemSleep, reason: "Watching for copied items")
       clipboardCount = NSPasteboard.general.changeCount
       lastTick = Date()
       let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
@@ -648,12 +546,13 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
       && (control || flags.contains(.maskCommand))
     if down, !copyKeyDown, !copied, !panel.isKeyWindow { pendingCopy = (Date(), control) }
     copyKeyDown = down
-    if sendingCopy { pendingCopy = nil }
     guard let pending = pendingCopy, -pending.pressed.timeIntervalSinceNow > 0.7 else { return }
     pendingCopy = nil
     PriceLog.write("\(pending.control ? "Control" : "Command")+C pressed, game copied nothing")
     model.reset()
-    model.status = "遊戲沒有複製到物品。請把滑鼠停在物品上，改按 ⌥ Option + C。"
+    model.status = pending.control
+      ? "遊戲沒有複製到物品。請確認滑鼠停在物品上，再按一次 ⌃ Control + C。"
+      : "遊戲沒有複製到物品。請改按 ⌃ Control + C（不是 ⌘ Command）。"
     present(at: NSEvent.mouseLocation)
   }
 
@@ -696,8 +595,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     hosting = NSHostingView(rootView: PriceView(
       model: model,
       close: { [weak self] in self?.hide() },
-      layout: { [weak self] in DispatchQueue.main.async { self?.fitPanel() } },
-      permission: { [weak self] in self?.showPermissionGuide() }))
+      layout: { [weak self] in DispatchQueue.main.async { self?.fitPanel() } }))
     panel.contentView = hosting
   }
 
@@ -759,30 +657,6 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   func windowDidBecomeKey(_ notification: Notification) { updateEscape() }
   func windowDidResignKey(_ notification: Notification) { updateEscape() }
-
-  @objc private func showPermissionGuide() {
-    hide()
-    NSApp.activate(ignoringOtherApps: true)
-    let alert = NSAlert()
-    if #available(macOS 27.3, *) {
-      alert.messageText = "自動讀取物品需要控制 Path of Exile 2 的權限"
-      alert.informativeText = "請在「系統設定 → 隱私權與安全性 → 覆蓋系統與App防護」中允許「PoE2 查價」。\n\n選擇「選擇App」，只加入 Path of Exile 2，並設為「總是」。\n\n這個權限只用來在你按下快捷鍵時，對遊戲送出「複製物品」。"
-    } else {
-      alert.messageText = "自動讀取物品需要「輔助使用」權限"
-      alert.informativeText = "請在「系統設定 → 隱私權與安全性 → 輔助使用」中允許「PoE2 查價」。\n\n這個權限只用來在你按下快捷鍵時，對遊戲送出「複製物品」。"
-    }
-    alert.addButton(withTitle: "開啟系統設定")
-    alert.addButton(withTitle: "稍後")
-    guard alert.runModal() == .alertFirstButtonReturn else { return }
-    var options: [String: Any] = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
-    if #available(macOS 27.3, *) {
-      options[kAXTrustedCheckOptionTargetBundleIdentifier as String] = gameBundleID
-    }
-    _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
-    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-      NSWorkspace.shared.open(url)
-    }
-  }
 
   // MARK: Demo
 
