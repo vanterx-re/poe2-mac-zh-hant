@@ -17,11 +17,12 @@ need=(
   lib/custom-effects.mjs
   lib/additional-effects.mjs
   lib/fonts.mjs
+  lib/steam.mjs
   runtime/node
   lib/ggpk-fileops
-  啟動器.command
-  檢查遊戲檔案.command
+  lib/diagnose.mjs
   'PoE2一鍵繁中啟動器.app/Contents/MacOS/PoE2Launcher'
+  'PoE2一鍵繁中啟動器.app/Contents/Helpers/PoE2 查價.app/Contents/MacOS/PoE2PriceCheck'
 )
 
 print -- "Packing release from $tool_root"
@@ -45,12 +46,15 @@ done
 
 # Copy tree except VCS, dist staging, and local junk.
 /usr/bin/rsync -a \
-  --exclude '.git/' \
+  --exclude '.git' \
   --exclude '.DS_Store' \
   --exclude 'dist/' \
   --exclude '/.poe2-update.*' \
   --exclude '*.ggpk' \
   --exclude '*.ggpk.*' \
+  --exclude '.poe2-zh-Hant-steam/' \
+  --exclude '_.index*.bin' \
+  --exclude '*.bundle.bin' \
   --exclude '*.zip' \
   --exclude 'poe2_production_Config.ini' \
   "$tool_root/" "$stage/$folder_name/"
@@ -58,8 +62,6 @@ done
 # Ensure executable bits for distribution.
 cd "$stage/$folder_name"
 /bin/chmod u+x -- \
-  啟動器.command \
-  檢查遊戲檔案.command \
   native-launcher/build.sh \
   scripts/pack-release.sh \
   runtime/node \

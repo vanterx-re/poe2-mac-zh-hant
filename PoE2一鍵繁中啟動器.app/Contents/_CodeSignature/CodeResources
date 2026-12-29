@@ -5,7 +5,17 @@
 	<key>files</key>
 	<dict/>
 	<key>files2</key>
-	<dict/>
+	<dict>
+		<key>Helpers/PoE2 查價.app</key>
+		<dict>
+			<key>cdhash</key>
+			<data>
+			2DTdPutXem1UhTHazc0nBjkKt8s=
+			</data>
+			<key>requirement</key>
+			<string>cdhash H"d834dd3eeb577a6d548531dacdcd2706390ab7cb"</string>
+		</dict>
+	</dict>
 	<key>rules</key>
 	<dict>
 		<key>^Resources/</key>

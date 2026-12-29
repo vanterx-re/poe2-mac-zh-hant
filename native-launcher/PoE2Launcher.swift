@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     NSApp.activate(ignoringOtherApps: true)
     MainActor.assumeIsolated {
       ChineseInputHelper.shared.start()
+      PriceCheckHelper.shared.start()
     }
   }
 
@@ -78,7 +79,7 @@ enum LauncherAction: String {
   var arguments: [String] {
     switch self {
     case .restore: return ["--restore"]
-    case .diagnose: return ["--launcher"]
+    case .diagnose: return []
     case .play: return ["--play"]
     case .playOptimized: return ["--play", "--optimize-effects"]
     case .playJapaneseFull: return ["--play", "--mode", "japanese-slot"]
@@ -173,6 +174,20 @@ struct LogLine: Identifiable, Equatable {
   let isError: Bool
 }
 
+enum AppTranslocation {
+  private typealias CreateOriginalPath = @convention(c) (CFURL, UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFURL>?
+
+  /// Looks up the Security function Sparkle and LetsMove also use. Returns nil when unavailable.
+  static func originalURL(of url: URL) -> URL? {
+    guard let handle = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_LAZY),
+          let symbol = dlsym(handle, "SecTranslocateCreateOriginalPathForURL") else { return nil }
+    let create = unsafeBitCast(symbol, to: CreateOriginalPath.self)
+    guard let original = create(url as CFURL, nil)?.takeRetainedValue() as URL?,
+          !original.path.contains("/AppTranslocation/") else { return nil }
+    return original
+  }
+}
+
 @MainActor
 final class LauncherModel: ObservableObject {
   @Published var status: RunState = .idle
@@ -180,6 +195,7 @@ final class LauncherModel: ObservableObject {
   @Published private(set) var isRunning = false
   @Published var showingCustom = false
   @Published var savedCustom = SavedCustomOptimization.load()
+  let game = GameInstallModel()
 
   func saveCustom(_ settings: SavedCustomOptimization) {
     settings.save()
@@ -243,19 +259,28 @@ final class LauncherModel: ObservableObject {
     return url
   }
 
+  /// The folder holding the .app. A freshly downloaded app runs from a randomized
+  /// App Translocation path, so map that back to where the user put it.
+  private var appFolder: URL? {
+    var bundle = Bundle.main.bundleURL
+    guard bundle.pathExtension == "app" else { return nil }
+    if isTranslocated {
+      guard let original = AppTranslocation.originalURL(of: bundle) else { return nil }
+      bundle = original
+    }
+    let candidate = bundle.deletingLastPathComponent()
+    return isToolRoot(candidate) ? candidate : nil
+  }
+
   private var toolRoot: URL? {
     if let env = ProcessInfo.processInfo.environment["POE2_ZH_TOOL_ROOT"], !env.isEmpty {
       let candidate = URL(fileURLWithPath: env, isDirectory: true)
       if isToolRoot(candidate) { return candidate }
     }
+    // The remembered folder may belong to an older copy, so the app's own folder wins.
+    if let folder = appFolder { return folder }
     if let remembered = rememberedToolRoot { return remembered }
 
-    // Prefer: folder containing PoE2一鍵繁中啟動器.app (fails under App Translocation)
-    let bundleURL = Bundle.main.bundleURL
-    if bundleURL.pathExtension == "app" {
-      let candidate = bundleURL.deletingLastPathComponent()
-      if isToolRoot(candidate) { return candidate }
-    }
     // Dev / swiftc without bundle: walk up from executable
     let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
     var dir = exe.deletingLastPathComponent()
@@ -267,15 +292,6 @@ final class LauncherModel: ObservableObject {
   }
 
   func rootForUpdate(prompt: Bool = false) -> URL? {
-    if let env = ProcessInfo.processInfo.environment["POE2_ZH_TOOL_ROOT"], !env.isEmpty {
-      let candidate = URL(fileURLWithPath: env, isDirectory: true)
-      if isToolRoot(candidate) { return candidate }
-    }
-    let bundle = Bundle.main.bundleURL
-    if bundle.pathExtension == "app" && !isTranslocated {
-      let parent = bundle.deletingLastPathComponent()
-      if isToolRoot(parent) { return parent }
-    }
     if let root = toolRoot { return root }
     return prompt ? promptForToolRoot() : nil
   }
@@ -300,8 +316,6 @@ final class LauncherModel: ObservableObject {
 
   func clearQuarantine(at root: URL) {
     let names = [
-      "啟動器.command",
-      "檢查遊戲檔案.command",
       "runtime/node",
       "lib/ggpk-fileops",
       "PoE2一鍵繁中啟動器.app",
@@ -334,7 +348,7 @@ final class LauncherModel: ObservableObject {
     panel.canChooseFiles = false
     panel.canChooseDirectories = true
     panel.allowsMultipleSelection = false
-    panel.message = "請選擇含有 Content.ggpk 的遊戲資料夾"
+    panel.message = "請選擇含有 Content.ggpk 或 Bundles2 的遊戲資料夾"
     panel.prompt = "檢查"
     panel.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
     if panel.runModal() == .OK, let url = panel.url {
@@ -352,15 +366,25 @@ final class LauncherModel: ObservableObject {
     guard !isRunning, !LauncherUpdater.shared.isUpdating else { return }
     let isCustom = action == .playCustom || action == .playJapaneseFullCustom
     if isCustom && customOptions.isEmpty { return }
+    var target = diagnosticDirectory
+    var editionArguments: [String] = []
+    if target == nil {
+      guard let install = game.require() else { return }
+      if action == .diagnose {
+        if !install.arguments.isEmpty { target = install.path }
+      } else {
+        editionArguments = install.arguments
+      }
+    }
     let arguments = action.arguments + (isCustom ? ["--custom-effects", customOptions.joined(separator: ",")] : [])
-      + (action == .diagnose ? diagnosticDirectory.map { [$0] } ?? [] : [])
+      + (action == .diagnose ? target.map { [$0] } ?? [] : editionArguments)
 
     var root = toolRoot
     if root == nil {
       if isTranslocated {
         lines = [
           LogLine(
-            text: "偵測到 macOS App Translocation（從「下載項目」直接開 .app 時常見）。請改雙擊「啟動器.command」，或手動選擇工具資料夾。",
+            text: "找不到工具資料夾。請在接下來的視窗選擇解壓縮後的整個工具資料夾。",
             isError: true
           ),
         ]
@@ -378,7 +402,7 @@ final class LauncherModel: ObservableObject {
     rememberToolRoot(root)
 
     let nodeURL = root.appendingPathComponent("runtime/node")
-    let applyURL = root.appendingPathComponent(action == .diagnose ? "檢查遊戲檔案.command" : "apply.mjs")
+    let applyURL = root.appendingPathComponent(action == .diagnose ? "lib/diagnose.mjs" : "apply.mjs")
     let helperURL = root.appendingPathComponent("lib/ggpk-fileops")
     ensureExecutable(nodeURL)
     ensureExecutable(helperURL)
@@ -396,7 +420,7 @@ final class LauncherModel: ObservableObject {
       return
     }
     guard FileManager.default.isExecutableFile(atPath: nodeURL.path) else {
-      lines = [LogLine(text: "runtime/node 沒有執行權限。請雙擊「啟動器.command」或在終端機對該檔執行 chmod u+x。", isError: true)]
+      lines = [LogLine(text: "runtime/node 沒有執行權限。請重新下載並解壓縮完整的工具資料夾。", isError: true)]
       status = .err("沒有執行權限")
       return
     }
@@ -413,17 +437,10 @@ final class LauncherModel: ObservableObject {
     }
 
     let process = Process()
-    if action == .diagnose {
-      process.executableURL = URL(fileURLWithPath: "/bin/zsh")
-    } else {
-      process.executableURL = nodeURL
-    }
+    process.executableURL = nodeURL
     process.arguments = [applyURL.path] + arguments
     process.currentDirectoryURL = root
     var env = ProcessInfo.processInfo.environment
-    if action == .diagnose {
-      env["POE2_DIAGNOSTIC_TOOL_ROOT"] = root.path
-    }
     if env["LANG"] == nil || env["LANG"]?.isEmpty == true {
       env["LANG"] = "zh_TW.UTF-8"
     }
@@ -532,9 +549,13 @@ struct ContentView: View {
       background
       VStack(spacing: 12) {
         brand
+        GameInstallRow(game: model.game, disabled: model.isRunning || updater.isUpdating)
         actions
         if ChineseInputHelper.isAvailable {
           ChineseInputControls()
+        }
+        if PriceCheckHelper.shared.isAvailable {
+          PriceCheckControls()
         }
         statusRow
         logPanel
@@ -556,7 +577,11 @@ struct ContentView: View {
       updater.checkOnStartup(model)
       DispatchQueue.main.async {
         ChineseInputHelper.shared.rememberMainWindow()
+        model.game.askOnFirstLaunch()
       }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      if !model.isRunning { model.game.refresh() }
     }
     .sheet(isPresented: $model.showingCustom) {
       CustomOptimizationView(save: { settings in
@@ -885,6 +910,58 @@ struct ContentView: View {
     }
   }
 
+}
+
+struct GameInstallRow: View {
+  @ObservedObject var game: GameInstallModel
+  let disabled: Bool
+
+  private let ink = Color(red: 0x14 / 255, green: 0x35 / 255, blue: 0x2f / 255)
+  private let jade = Color(red: 0x1f / 255, green: 0x6b / 255, blue: 0x5a / 255)
+  private let danger = Color(red: 0x8a / 255, green: 0x4a / 255, blue: 0x3a / 255)
+
+  private var text: String {
+    if let current = game.current { return "目前版本：\(current.label)" }
+    return game.installs.isEmpty ? "找不到 Path of Exile 2" : "請選擇遊戲版本"
+  }
+
+  private var missing: Bool { game.current == nil && game.installs.isEmpty }
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Text(text)
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(missing ? danger : ink)
+        .lineLimit(1)
+        .help(game.current?.path ?? "")
+      Button {
+        game.refresh()
+        if missing {
+          game.pickFolder(missing: true)
+        } else {
+          GameInstallMenu(model: game).show()
+        }
+      } label: {
+        HStack(spacing: 4) {
+          Text(missing ? "選擇資料夾…" : game.current == nil ? "選擇" : "切換")
+          if !missing {
+            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+          }
+        }
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(jade)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(Color.white.opacity(0.75)))
+        .overlay(Capsule().stroke(jade.opacity(0.3), lineWidth: 1))
+        .contentShape(Capsule())
+      }
+      .buttonStyle(.plain)
+      .disabled(disabled)
+      .opacity(disabled ? 0.6 : 1)
+      .help("切換官網版或 Steam 版，或選擇其他遊戲資料夾")
+    }
+  }
 }
 
 @MainActor

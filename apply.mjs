@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync,
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync,
   readdirSync, readFileSync, readSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
@@ -12,6 +12,7 @@ import { addChineseFonts, chineseFont, japaneseFontVersion, japaneseUISettings }
 import { additionalOptionsFor } from './lib/additional-effects.mjs';
 import { collectCustomEffects, customEffectOptions, customEffectsVersion, isPlayerSkill,
   parseCustomEffects, transformCustomEffect } from './lib/custom-effects.mjs';
+import { diagnoseSteam, findSteamInstalls, looksLikeSteam, openLooseStorage, runSteam, steamGameApp } from './lib/steam.mjs';
 
 const gameApp = 'Path of Exile 2.app';
 const defaultGameDirectory = join(homedir(), 'Library/Application Support/Path of Exile 2');
@@ -82,9 +83,21 @@ function configurePatchMode(name) {
 // All archive reads are synchronous. One handle is active at a time.
 let pack;
 let packLength;
+// Set while reading the loose Bundles2 files of the Steam edition.
+let loose;
 
+// A string is a GGPK path; an object describes loose Steam files.
 function withArchive(path, inspect) {
-  if (pack !== undefined) throw new Error('A GGPK file is already open');
+  if (pack !== undefined || loose !== undefined) throw new Error('A GGPK file is already open');
+  if (typeof path === 'object') {
+    loose = openLooseStorage(path, { decode: decodeBundle, parse: readIndex, rawBlock: rawOodleBlock });
+    try {
+      return inspect(loose.revision);
+    } finally {
+      loose.close();
+      loose = undefined;
+    }
+  }
   const handle = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const revision = fstatSync(handle, { bigint: true });
@@ -109,6 +122,7 @@ function withArchive(path, inspect) {
 }
 
 function readPack(length, offset) {
+  if (loose) return loose.read(length, offset);
   if (!Number.isSafeInteger(length) || !Number.isSafeInteger(offset) || length < 0 || offset < 0 || offset + length > packLength) {
     throw new Error(`GGPK record is outside the archive at offset ${offset}`);
   }
@@ -236,6 +250,7 @@ function indexedRoot() {
 }
 
 function loadIndex() {
+  if (loose) return loose.loadIndex();
   const records = indexedRoot();
   const raw = decodeRecord(records.indexRecord);
   return { ...records, raw, ...readIndex(raw) };
@@ -294,6 +309,7 @@ function murmurPath(path) {
 }
 
 function lookupPackedBundle(index, bundleNumber) {
+  if (loose) return loose.lookup(index, bundleNumber);
   const bundle = index.bundles[bundleNumber];
   if (!bundle) throw new Error(`Invalid index bundle number ${bundleNumber}`);
   const components = `${bundle.name}.bundle.bin`.split('/');
@@ -366,6 +382,7 @@ function encodeUpdatedIndex(index, changedChunks) {
 }
 
 function storedDigest(record) {
+  if (loose) return record.kind === 'FILE' ? loose.digest(record) : Buffer.alloc(32);
   return readPack(32, record.offset + (record.kind === 'PDIR' ? 16 : 12));
 }
 
@@ -380,12 +397,17 @@ function directoryDigest(directory, changes = new Map()) {
 }
 
 function verifyDirectory(directory) {
+  if (loose) return;
   if (!directoryDigest(directory).equals(storedDigest(directory))) {
     throw new Error(`Invalid GGPK directory digest for ${directory.name || '(root)'}`);
   }
 }
 
 function appendBundleContents(record, originalSize, additions) {
+  if (loose) {
+    const size = additions.reduce((sum, part) => sum + part.length, originalSize);
+    return { size, segments: additions };
+  }
   const header = readPack(60, record.dataOffset);
   const chunkCount = header.readUInt32LE(36);
   const chunkSize = header.readUInt32LE(40);
@@ -509,6 +531,7 @@ function verifyQuestFlags(original, localized, layout) {
 }
 
 function verifyPayloadDigest(record) {
+  if (loose) return loose.checkHeader(record);
   const digest = createHash('sha256');
   for (let offset = 0; offset < record.dataLength; offset += 1024 * 1024) {
     digest.update(readPack(Math.min(record.dataLength - offset, 1024 * 1024), record.dataOffset + offset));
@@ -839,6 +862,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
     const digest = storedDigest(index.indexRecord).toString('hex');
     const rootDigest = storedDigest(index.root).toString('hex');
     if (rejectLegacyPatch && hasLegacyJapaneseRedirect(index)) {
+      if (loose) throw new Error('偵測到其他工具留下的日文覆蓋。請先用該工具還原，或在 Steam 驗證遊戲檔案的完整性後再套用。');
       throw new Error('偵測到舊版日文覆蓋，但缺少可驗證的還原紀錄。請用官方啟動器修復原始 GGPK 後再套用。');
     }
     const { pairs, descriptions, unmatched, filterPreserved } = localizedPaths(index);
@@ -947,7 +971,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
       if (encoded.size !== appendAt) throw new Error(`Wrong rewritten size for ${bundle.name}`);
       index.raw.writeUInt32LE(encoded.size, bundle.sizeOffset);
       markChanged(index.raw, bundle.sizeOffset, 4);
-      const change = { record, parents, segments: encoded.segments };
+      const change = { record, parents, segments: encoded.segments, ...(loose ? { number, originalSize: bundle.size } : {}) };
       changes.push(change);
       bundleChanges.set(number, { change, record, parents, originalSize: bundle.size, additions, appendAt });
     }
@@ -995,7 +1019,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
             existing.change.segments = encoded.segments;
             existing.appendAt = encoded.size;
           } else {
-            const change = { record, parents, segments: encoded.segments };
+            const change = { record, parents, segments: encoded.segments, ...(loose ? { number, originalSize: bundle.size } : {}) };
             changes.push(change);
             bundleChanges.set(number, { change, record, parents, originalSize, additions, appendAt: encoded.size });
           }
@@ -1070,7 +1094,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
         index.raw.writeUInt32LE(encoded.size, bundle.sizeOffset);
         markChanged(index.raw, bundle.sizeOffset, 4);
         if (existing) existing.change.segments = encoded.segments;
-        else changes.push({ record, parents, segments: encoded.segments });
+        else changes.push({ record, parents, segments: encoded.segments, ...(loose ? { number, originalSize } : {}) });
       }
     }
 
@@ -1167,7 +1191,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
             existing.change.segments = encoded.segments;
             existing.appendAt = encoded.size;
           } else {
-            const change = { record, parents, segments: encoded.segments };
+            const change = { record, parents, segments: encoded.segments, ...(loose ? { number, originalSize: bundle.size } : {}) };
             changes.push(change);
             bundleChanges.set(number, { change, record, parents, originalSize, additions, appendAt: encoded.size });
           }
@@ -1175,7 +1199,12 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
       }
     }
 
-    if (changedChunks.size > 0) {
+    let steamPatch;
+    if (loose && changedChunks.size > 0) {
+      // Keep the original bundle sizes in the index.
+      for (const change of changes) index.raw.writeUInt32LE(change.originalSize, index.bundles[change.number].sizeOffset);
+      steamPatch = loose.build(index, changes.map(change => ({ ...change, additions: change.segments })));
+    } else if (changedChunks.size > 0) {
       const segments = encodeUpdatedIndex(index, changedChunks);
       changes.push({ record: index.indexRecord, parents: [index.root, index.bundleFolder], segments });
     }
@@ -1184,6 +1213,7 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
       revision, digest, rootDigest, changes, redirects, descriptionChanges, localized, fallback, unmatched,
       tables, imageResources, descriptions: descriptions.length, skipped, filterPreserved,
       filterSafety, patchMode, effects, custom, effectContents, fontChanges, fontContent,
+      ...(steamPatch ? { steamPatch } : {}),
     };
   });
 }
@@ -1297,11 +1327,11 @@ function readOriginalLanguage(directory) {
   }
 }
 
-function assertGameClosed(directory) {
+function assertGameClosed(directory, app = gameApp) {
   // Only block the real game / PackCheck under Path of Exile 2.app.
   // Do NOT match this tool's native UI binary (…/PoE2一鍵繁中啟動器.app/…/PoE2Launcher):
   // that false positive made「繁中啟動／還原啟動」always exit 1 while the app was open.
-  const executables = join(directory, gameApp, 'Contents/MacOS') + '/';
+  const executables = join(directory, app, 'Contents/MacOS') + '/';
   const bareGame = /^(?:.*\/Contents\/MacOS\/)?(?:Path of Exile 2|PackCheck)$/;
   const output = execFileSync('/bin/ps', ['-axo', 'pid=,comm='], { encoding: 'utf8' });
   for (const line of output.split('\n')) {
@@ -1638,8 +1668,134 @@ function launchGame(directory, locale, skipPatch) {
   console.log('已開啟 Path of Exile 2。若啟動器顯示 Launch，請按下繼續。');
 }
 
+const planCoverage = plan => `${plan.tables} 張文字表、${plan.imageResources} 個圖片資源、${plan.descriptions} 個說明檔，含 ${plan.localized} 段官方繁中說明。`;
+const planPairLabel = () => (patchModes[patchMode].slot === 'japanese' ? '日文' : '英文');
+
+function reportPlan(plan, mode) {
+  if (plan.charactersRedirected) {
+    throw new Error(`${charactersTable} 仍指向繁中，會造成怪物 Invalid class 錯誤。請先還原，再重新套用繁中。`);
+  } else if (patchModes[patchMode].slot === 'english') {
+    console.log(`為避免怪物職業錯誤，${charactersTable} 維持英文、未改指向繁中`);
+  }
+  if (plan.filterPreserved.length > 0) {
+    console.log(`為保留英文篩選器／市集英文名，以下名表維持英文、未改指向繁中\n${plan.filterPreserved.join('\n')}`);
+  }
+  for (const note of plan.filterSafety?.notes ?? []) console.log(`檢核：${note}`);
+  if (plan.skipped.length > 0) console.warn(`以下資料表的語系版本結構不同，已跳過\n${plan.skipped.join('\n')}`);
+  if (optimizeEffects) {
+    for (const [category, label] of Object.entries(effectCategories)) {
+      const result = plan.effects.categories[category];
+      console.log(`特效優化 ${category} ${label}：${result.files} 個檔案，減少 ${result.removed} 個粒子發射器。`);
+    }
+    if (plan.effects.unsupported.length > 0) {
+      console.warn(`以下特效檔格式未支援，保留原樣\n${plan.effects.unsupported.join('\n')}`);
+    }
+    if (mode !== 'check' && plan.effects.files === 0) {
+      throw new Error('這個遊戲版本沒有可安全優化的特效。請改用「中文化」。');
+    }
+  }
+  if (customEffects) {
+    for (const option of customEffects) {
+      console.log(`自訂特效 ${customEffectOptions[option]}：${plan.custom.options[option]} 個檔案。`);
+    }
+    if (plan.custom.unsupported.length > 0) {
+      console.warn(`有 ${plan.custom.unsupported.length} 項特效格式未支援，該項保留原樣。`);
+      for (const line of plan.custom.unsupported.slice(0, 20)) console.warn(line);
+    }
+    if (mode !== 'check') {
+      const missing = customEffects.filter(option => plan.custom.options[option] === 0);
+      if (missing.length > 0) {
+        throw new Error(`這個遊戲版本找不到可套用的特效：${missing.map(option => customEffectOptions[option]).join('、')}。請取消這些選項後再試。`);
+      }
+    }
+  }
+  if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的${planPairLabel()}配對。`);
+  if (plan.fontChanges > 0) console.log('日文全中文化將加入遊戲內建的繁中字型 Noto Sans CJK TC。');
+}
+
+function steamEngine() {
+  const settings = {
+    patchMode,
+    ...(optimizeEffects ? { effectsOptimization: effectsVersion } : {}),
+    ...(customEffects ? { customEffects: { version: customEffectsVersion, options: customEffects } } : {}),
+    ...(patchMode === 'japanese-slot' ? { japaneseFontFix: japaneseFontVersion } : {}),
+  };
+  const label = value => (patchModes[value.patchMode]?.label ?? String(value.patchMode)) +
+    (value.customEffects ? '＋自訂特效優化' : value.effectsOptimization ? '＋特效優化' : '');
+  return {
+    settings,
+    label,
+    locale: playLocale,
+    swap: (source, destination) => fileOperation('swap', source, destination),
+    assertClosed: directory => assertGameClosed(directory, steamGameApp),
+    inspect: (source, action) => withArchive(source, () => action(loadIndex())),
+    plan: (source, prepare, rejectLegacy) => planArchive(source, prepare, rejectLegacy, optimizeEffects, !prepare && !rejectLegacy && steamChecking),
+    assertUnpatched(source) {
+      if (withArchive(source, () => hasLegacyJapaneseRedirect(loadIndex()))) {
+        throw new Error('偵測到其他工具留下的日文覆蓋。請用該工具還原，或在 Steam 驗證遊戲檔案的完整性。');
+      }
+    },
+    verifyContents(source, expected) {
+      if (expected.size === 0) return;
+      withArchive(source, () => {
+        const index = loadIndex();
+        const cache = new Map();
+        for (const [assetPath, cursor] of locateAssets(index, [...expected.keys()])) {
+          const data = readIndexedAsset(index, cursor, cache);
+          if (createHash('sha256').update(data).digest('hex') !== expected.get(assetPath)) {
+            throw new Error(`特效資源讀回驗證失敗 ${assetPath}`);
+          }
+        }
+      });
+    },
+    report(plan, mode) {
+      reportPlan(plan, mode);
+      if (mode === 'check') {
+          if (plan.redirects === 0 && plan.descriptionChanges === 0 && plan.fontChanges === 0) {
+          console.log(`${planPairLabel()}語系已套用繁中（${patchModes[patchMode].label}）。已驗證 ${planCoverage(plan)}`);
+        } else {
+          console.log(`已驗證 ${planCoverage(plan)}`);
+          console.log(`待重導 ${plan.redirects} 個${planPairLabel()}資源，並更新 ${plan.descriptionChanges} 個共用說明檔。`);
+        }
+      } else if (!plan.steamPatch) {
+        throw new Error('目前的索引已是繁中，但缺少可驗證的還原紀錄。請在 Steam 驗證遊戲檔案的完整性後再試。');
+      }
+    },
+    reportDone(plan, digest) {
+      console.log(`繁中已套用到${planPairLabel()}語系（${patchModes[patchMode].label}）。已驗證 ${planCoverage(plan)}`);
+      if (plan.fallback > 0) console.log(`官方包內有 ${plan.fallback} 段共用說明缺少繁中譯文。`);
+      console.log(`新版索引 SHA-256 ${digest}`);
+    },
+  };
+}
+let steamChecking = false;
+
+function hasStandaloneFiles(directory) {
+  return existsSync(join(directory, gameApp)) || existsSync(join(directory, 'Content.ggpk'));
+}
+
+// Returns 'steam' or 'standalone'. Without options the default standalone folder keeps priority.
+function chooseEdition(folder, edition, explicit) {
+  if (!explicit && !edition) {
+    if (revisionAt(folder)) return { kind: 'standalone', folder };
+    const installs = findSteamInstalls();
+    if (installs.length > 1) throw new Error(`找到多個 Steam 版安裝，請用 --game-dir 指定：${installs.join('、')}`);
+    return installs.length === 1 ? { kind: 'steam', folder: installs[0] } : { kind: 'standalone', folder };
+  }
+  if (edition === 'steam') return { kind: 'steam', folder };
+  if (edition === 'standalone') {
+    if (!existsSync(join(folder, gameApp, 'Contents/Info.plist')) || !existsSync(join(folder, 'Content.ggpk'))) {
+      throw new Error(`這個資料夾不是完整的官網版 PoE 2（需要 ${gameApp} 和 Content.ggpk）：${folder}`);
+    }
+    return { kind: 'standalone', folder };
+  }
+  return { kind: !hasStandaloneFiles(folder) && looksLikeSteam(folder) ? 'steam' : 'standalone', folder };
+}
+
 function main(args) {
   let folder = defaultGameDirectory;
+  let explicitFolder = false;
+  let edition;
   let mode = 'apply';
   let launch = true;
   configurePatchMode(defaultPatchMode);
@@ -1654,10 +1810,11 @@ function main(args) {
         '--optimize-effects  套用繁中並減少指定技能的裝飾性粒子特效\n' +
         `--custom-effects LIST  套用繁中與自選特效優化，以逗號分隔：${Object.entries(customEffectOptions).map(([key, label]) => `${key}=${label}`).join('、')}\n` +
         '--mode english-slot-filter-safe|japanese-slot  補丁模式（預設 english-slot-filter-safe）\n' +
-        '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄');
+        '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄，或 Steam 版的遊戲目錄\n' +
+        '--edition standalone|steam  指定並驗證遊戲版本類型');
       return;
     }
-    if (['--play', '--restore', '--check'].includes(argument)) {
+    if (['--play', '--restore', '--check', '--diagnose'].includes(argument)) {
       mode = argument.slice(2);
     } else if (argument === '--no-launch') {
       launch = false;
@@ -1670,6 +1827,9 @@ function main(args) {
       configurePatchMode(args[++position]);
     } else if (argument === '--game-dir' && args[position + 1] && !args[position + 1].startsWith('--')) {
       folder = resolve(args[++position]);
+      explicitFolder = true;
+    } else if (argument === '--edition' && ['standalone', 'steam'].includes(args[position + 1])) {
+      edition = args[++position];
     } else {
       throw new Error(`無法識別的參數 ${argument}，請使用 --help 查看用法`);
     }
@@ -1678,7 +1838,15 @@ function main(args) {
   if (customEffects && mode === 'restore') throw new Error('--restore 不能與 --custom-effects 同時使用');
   if (customEffects && optimizeEffects) throw new Error('--custom-effects 不能與 --optimize-effects 同時使用');
   if (process.platform !== 'darwin' || process.arch !== 'arm64') throw new Error('此工具適用於 Apple Silicon 的 macOS 原生版 PoE 2');
-  const directory = realpathSync(folder);
+  const chosen = chooseEdition(folder, edition, explicitFolder);
+  const directory = realpathSync(chosen.folder);
+  if (chosen.kind === 'steam') {
+    steamChecking = mode === 'check';
+    if (mode === 'diagnose') diagnoseSteam(directory, steamEngine());
+    else runSteam(directory, { mode, launch }, steamEngine());
+    return;
+  }
+  if (mode === 'diagnose') throw new Error('官網版請使用啟動器的「檢查遊戲檔案」。');
   const build = readBuild(directory);
   const active = join(directory, 'Content.ggpk');
   if (mode !== 'check') assertGameClosed(directory);
@@ -1787,47 +1955,9 @@ function main(args) {
     throw new Error('準備套用時 GGPK 已變動。請確認遊戲與工具皆已關閉，再重新執行。');
   }
   unchanged(active, plan.revision);
-  if (plan.charactersRedirected) {
-    throw new Error(`${charactersTable} 仍指向繁中，會造成怪物 Invalid class 錯誤。請先還原，再重新套用繁中。`);
-  } else if (patchModes[patchMode].slot === 'english') {
-    console.log(`為避免怪物職業錯誤，${charactersTable} 維持英文、未改指向繁中`);
-  }
-  const coverage = `${plan.tables} 張文字表、${plan.imageResources} 個圖片資源、${plan.descriptions} 個說明檔，含 ${plan.localized} 段官方繁中說明。`;
-  if (plan.filterPreserved.length > 0) {
-    console.log(`為保留英文篩選器／市集英文名，以下名表維持英文、未改指向繁中\n${plan.filterPreserved.join('\n')}`);
-  }
-  for (const note of plan.filterSafety?.notes ?? []) console.log(`檢核：${note}`);
-  if (plan.skipped.length > 0) console.warn(`以下資料表的語系版本結構不同，已跳過\n${plan.skipped.join('\n')}`);
-  const pairLabel = patchModes[patchMode].slot === 'japanese' ? '日文' : '英文';
-  if (optimizeEffects) {
-    for (const [category, label] of Object.entries(effectCategories)) {
-      const result = plan.effects.categories[category];
-      console.log(`特效優化 ${category} ${label}：${result.files} 個檔案，減少 ${result.removed} 個粒子發射器。`);
-    }
-    if (plan.effects.unsupported.length > 0) {
-      console.warn(`以下特效檔格式未支援，保留原樣\n${plan.effects.unsupported.join('\n')}`);
-    }
-    if (mode !== 'check' && plan.effects.files === 0) {
-      throw new Error('這個遊戲版本沒有可安全優化的特效。請改用「中文化」。');
-    }
-  }
-  if (customEffects) {
-    for (const option of customEffects) {
-      console.log(`自訂特效 ${customEffectOptions[option]}：${plan.custom.options[option]} 個檔案。`);
-    }
-    if (plan.custom.unsupported.length > 0) {
-      console.warn(`有 ${plan.custom.unsupported.length} 項特效格式未支援，該項保留原樣。`);
-      for (const line of plan.custom.unsupported.slice(0, 20)) console.warn(line);
-    }
-    if (mode !== 'check') {
-      const missing = customEffects.filter(option => plan.custom.options[option] === 0);
-      if (missing.length > 0) {
-        throw new Error(`這個遊戲版本找不到可套用的特效：${missing.map(option => customEffectOptions[option]).join('、')}。請取消這些選項後再試。`);
-      }
-    }
-  }
-  if (plan.unmatched > 0) console.log(`${plan.unmatched} 個繁中資源在此版本找不到完整的${pairLabel}配對。`);
-  if (plan.fontChanges > 0) console.log('日文全中文化將加入遊戲內建的繁中字型 Noto Sans CJK TC。');
+  reportPlan(plan, mode);
+  const coverage = planCoverage(plan);
+  const pairLabel = planPairLabel();
   if (plan.redirects === 0 && plan.descriptionChanges === 0 && plan.fontChanges === 0) {
     if ((optimizeEffects || customEffects) && mode !== 'check') {
       throw new Error('目前 GGPK 已是繁中，但缺少可驗證的還原紀錄，無法套用特效優化。請使用官方啟動器修復遊戲檔。');
