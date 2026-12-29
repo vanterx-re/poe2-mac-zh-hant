@@ -97,12 +97,22 @@ final class PriceCheckHelper: ObservableObject {
 struct PriceCheckControls: View {
   @ObservedObject private var helper = PriceCheckHelper.shared
   private let ink = Color(red: 0x14 / 255, green: 0x35 / 255, blue: 0x2f / 255)
+  private let jade = Color(red: 0x1f / 255, green: 0x6b / 255, blue: 0x5a / 255)
 
   var body: some View {
     Toggle(isOn: Binding(get: { helper.enabled }, set: { helper.setEnabled($0) })) {
       VStack(alignment: .leading, spacing: 2) {
-        Text("開啟遊戲內查價")
-          .font(.system(size: 14, weight: .semibold))
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+          Text("開啟遊戲內查價")
+            .font(.system(size: 14, weight: .semibold))
+          Text("目前僅支援手把模式")
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(jade)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 1)
+            .background(Capsule().fill(jade.opacity(0.12)))
+        }
+        .fixedSize()
         Text("滑鼠停在物品上按 ⌃ Control + C，旁邊會顯示價格。")
           .font(.system(size: 12))
           .foregroundStyle(.secondary)
