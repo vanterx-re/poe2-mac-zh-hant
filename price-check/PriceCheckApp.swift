@@ -95,8 +95,8 @@ final class PriceModel: ObservableObject {
       let rates = await client.rates
       let result = try await client.trade(search.query)
       guard current == generation else { return }
-      price = nil; equivalent = nil; priceNote = nil
-      listTitle = "類似裝備最低價"
+      price = nil; equivalent = nil; priceNote = nil; change = nil
+      listTitle = searched.item.unique == nil ? "類似裝備最低價" : "符合條件的最低價"
       listNote = search.summary
       present(result, rates: rates, reference: nil, isSimilar: true)
       PriceLog.write("custom search, \(search.summary), price \(price ?? "-"), listings " + rows.map(\.left).joined(separator: " / "))
@@ -215,6 +215,13 @@ final class PriceModel: ObservableObject {
         listNote = nil
         problems.append(error.localizedDescription)
       }
+    }
+    let uniqueConditions = TradeQuery.uniqueConditions(item)
+    if !uniqueConditions.isEmpty {
+      searched = (item, 0)
+      conditions = uniqueConditions
+      showAdvanced = wantsAdvanced
+      if showAdvanced { PriceLog.write("advanced section opened after lookup") }
     }
     if let automatic {
       searched = (item, automatic.looseness)

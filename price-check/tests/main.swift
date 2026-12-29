@@ -236,6 +236,201 @@ let unchanged = boots.flatMap { TradeQuery.similar($0) }.flatMap { auto in
 check("unchanged selection repeats the automatic search", unchanged == true)
 check("custom search needs a condition", boots.flatMap { TradeQuery.custom($0, conditions: [], looseness: 0) } == nil)
 
+// MARK: Unique conditions
+
+func uniqueChoices(_ text: String) -> (item: ParsedItem?, choices: [TradeQuery.Condition]) {
+  let item = dictionary.parse(text)
+  return (item, item.map(TradeQuery.uniqueConditions) ?? [])
+}
+func searchAll(_ entry: (item: ParsedItem?, choices: [TradeQuery.Condition])) -> String {
+  let all = entry.choices.map { choice -> TradeQuery.Condition in var choice = choice; choice.selected = true; return choice }
+  return json(entry.item.flatMap { TradeQuery.custom($0, conditions: all, looseness: 0) })
+}
+let flame = uniqueChoices("""
+物品種類: 弓
+稀有度: 傳奇
+你無法使用這項裝備，它的數值將被忽略
+--------
+希望之火
+部落弓
+--------
+物理傷害: 37 到 55
+火焰傷害: 189 到 462 (fire)
+暴擊率: 5.00%
+每秒攻擊次數: 1.32 (augmented)
+--------
+需求: 等級 50, 89 敏捷
+--------
+物品等級: 81
+--------
+{ 固定詞綴 }
+目標可同時受到你的+1個中毒影響
+--------
+賦予技能: 等級 18 燃焰漩渦
+--------
+{ 傳奇詞綴 — 傷害,元素,火焰,攻擊 }
+附加189(152-195)至462(449-517)火焰傷害
+{ 傳奇詞綴 — 攻擊,速度 }
+增加15(13-18)%攻擊速度
+{ 傳奇詞綴 — 元素,火焰,異常狀態 }
+由此武器施加的點燃會擴散至在2 公尺內停留
+0.5 秒的其他敵人
+{ 傳奇詞綴 }
+使點燃更快造成傷害的詞綴同時會影響其擴散的速度 — 無法變動的值
+{ 傳奇詞綴 — 傷害,元素,火焰,異常狀態 }
+加快60(50-100)%你造成的點燃造成傷害的速度
+{ 傳奇詞綴 — 傷害,元素,火焰 }
+火之化身 — 無法變動的值
+--------
+"只要還有一簇火焰在閃爍，我們的血脈就會延續。
+而當再也沒有任何東西能投入火中時，
+我們就焚燒敵人來取暖！"
+- 冬之絲克瑪．瓦拉什塔
+""")
+check("unique keeps default lookup", flame.item?.stats.isEmpty == true && flame.item.flatMap { TradeQuery.similar($0) } == nil)
+check("unique conditions start unchecked", !flame.choices.isEmpty && !flame.choices.contains(where: \.selected))
+check("unique variable mods, skill and DPS", flame.choices.map(\.id) == ["dps", "skill.blazing_vortex", "explicit.stat_709508406", "explicit.stat_210067635", "explicit.stat_2443492284", "corrupted"])
+check("unique search stays on that unique", searchAll(flame).contains("\"name\":\"The Flame of Hope\"") && searchAll(flame).contains("\"corrupted\":{\"option\":\"false\"}"))
+let tusk = uniqueChoices("""
+物品種類: 單手劍
+稀有度: 傳奇
+綠獠牙
+聖域之劍
+--------
+物理傷害: 18 到 35 (augmented)
+暴擊率: 5.00%
+每秒攻擊次數: 1.62 (augmented)
+--------
+需求: 等級 10, 11 力量, 15 敏捷
+--------
+物品等級: 81
+--------
+{ 固定詞綴 }
+受招架持續額外+2(1-2)秒
+--------
+{ 傳奇詞綴 — 傷害,物理,攻擊 }
+附加8(8-12)至18(14-20)物理傷害
+{ 傳奇詞綴 — 攻擊,速度 }
+增加12(10-15)%攻擊速度
+{ 傳奇詞綴 — 能力 }
++15(10-20)點敏捷
+{ 傳奇詞綴 }
+在副手時，無畏突刺在擊中時會施加受招架
+在主手時，擊中不會移除受招架減益效果
+在主手時，所有擊中皆視為消耗受招架減益效果 — 無法變動的值
+--------
+"戈爾瑟的綠獠牙擊退了不朽帝國的走狗，
+讓牠們夾著尾巴狼狽逃回薩恩……
+其餘則化為養分，滋養那片牠們膽敢以征伐玷汙的土地。"
+- 瑞佛領主
+""")
+check("fixed multi-line mod skipped", tusk.choices.map(\.id) == ["pdps", "implicit.stat_2427429583", "explicit.stat_1940865751", "explicit.stat_210067635", "explicit.stat_3261801346", "corrupted"])
+check("smaller penalty is better", searchAll(uniqueChoices("""
+物品種類: 魔力藥劑
+稀有度: 傳奇
+拉維安加之泉
+巨大魔力藥劑
+--------
+品質: +11% (augmented)
+每 2 秒恢復 51 (augmented) 魔力
+每次使用會從 75 充能次數中消耗 10 次
+目前有 75 充能次數
+--------
+需求: 等級 49
+--------
+物品等級: 81
+--------
+{ 傳奇詞綴 }
+此藥劑無法使用，但會持續套用其效果 — 無法變動的值
+{ 傳奇詞綴 }
+減少75(80-70)%恢復量
+--------
+“我該如何面對我在瓦爾克拉斯所目睹的一切？
+先祖保佑！我的酒杯，滿溢了。”
+——拉維安加，岡姆的前任顧問
+--------
+右鍵點擊以喝下藥劑。只有裝備於腰帶上時才會充能。在水井或殺死怪物可回復充能次數。
+""")).contains("\"id\":\"explicit.stat_700317374\",\"value\":{\"min\":-75}"))
+check("lower cost is better", searchAll(uniqueChoices("""
+物品種類: 護符
+稀有度: 傳奇
+山地之息
+藍玉護符
+--------
+持續 4 秒
+每次使用會從 40 充能次數中消耗 17 (augmented) 次
+目前有 40 充能次數
++25%冰冷抗性
+--------
+需求: 等級 5
+--------
+物品等級: 79
+--------
+{ 固定詞綴 }
+當你被冰冷傷害擊中時使用
+--------
+{ 傳奇詞綴 }
+每次使用減少15(15-10)%充能
+{ 傳奇詞綴 — 護符 }
+使用時賦予一顆暴擊球 — 無法變動的值
+--------
+"擁抱蒼穹、
+駕馭驅使雲霧雷電的勁風，
+方能體認自由的感動。"
+- 啞風之言
+--------
+達成特定條件時會自動使用。只有裝備於腰帶上時才會充能。可在水井，或是透過擊殺怪物補充。
+""")).contains("\"id\":\"explicit.stat_388617051\",\"value\":{\"max\":-15}"))
+check("quiver implicit", uniqueChoices("""
+物品種類: 箭袋
+稀有度: 傳奇
+卡迪羅的詭計
+灌注箭袋
+--------
+需求: 等級 66
+--------
+物品等級: 80
+--------
+{ 固定詞綴 — 攻擊,速度 }
+增加8(7-10)%攻擊速度
+--------
+{ 傳奇詞綴 — 攻擊 }
+每支射出的箭矢為逐漸增強、碎片、倒轉、鑽石、貪婪，或重擊箭矢 — 無法變動的值
+--------
+"人無法克服機運，但只要操縱得當，
+所有結果都能有其裨益……"
+- 卡迪羅．普蘭德斯
+--------
+持弓時才可裝備。
+""").choices.map(\.id) == ["implicit.stat_681332047", "corrupted"])
+let extra = uniqueChoices("""
+物品種類: 頭部
+稀有度: 傳奇
+血之代價
+兇猛巨盔
+--------
+護甲值: 507
+--------
+插槽: S
+--------
+物品等級: 82
+--------
+{ 汙染附魔 }
+增加5%移動速度
+--------
+{ 傳奇詞綴 }
+你存在範圍內的隊員施放法術時，
+你獻祭10(5-15)%的魔力，而隊伍成員會偷取該魔力
+{ 傳奇詞綴 }
++100(100-100)最大生命
+--------
+已汙染
+""")
+check("multi-line, enchant, sockets and corrupted", extra.choices.map(\.id) == ["enchant.stat_2250533757", "explicit.stat_603021645", "sockets", "corrupted"]
+  && searchAll(extra).contains("\"rune_sockets\":{\"min\":1}") && searchAll(extra).contains("\"corrupted\":{\"option\":\"true\"}"))
+check("no conditions for unidentified or typed uniques", unidentified.map(TradeQuery.uniqueConditions)?.isEmpty == true
+  && dictionary.parse("金縷帽").map(TradeQuery.uniqueConditions)?.isEmpty == true)
+
 // MARK: Long press
 
 let t0 = Date(timeIntervalSince1970: 0)

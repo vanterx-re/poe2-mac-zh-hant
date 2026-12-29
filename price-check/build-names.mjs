@@ -97,7 +97,7 @@ for (const group of items.result) {
 const chineseStats = await getJson('https://pathofexile.tw/api/trade2/data/stats');
 const stats = [];
 for (const group of chineseStats.result) {
-  if (group.id === 'sanctum' || group.id === 'skill') continue;
+  if (group.id === 'sanctum') continue;
   for (const entry of group.entries) stats.push([entry.id, entry.text]);
 }
 

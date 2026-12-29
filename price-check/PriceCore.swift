@@ -28,6 +28,7 @@ struct ItemProperties {
   var physicalDPS = 0.0
   var elementalDPS = 0.0
   var defences: [String: Double] = [:]
+  var raisedQuality = false
 }
 
 struct ParsedItem {
@@ -38,6 +39,9 @@ struct ParsedItem {
   var base: ItemName?
   var stats: [StatLine] = []
   var properties = ItemProperties()
+  /// Only filled for identified uniques. `stats` stays empty for them.
+  var uniqueStats: [StatLine] = []
+  var sockets = 0
   var corrupted = false
   var unidentified = false
   var unidentifiedTier: Int?
@@ -149,7 +153,7 @@ final class ItemDictionary {
     return (text.lowercased(), numbers)
   }
 
-  private func matchStat(_ line: String, implicit: Bool, itemClass: String?) -> StatLine? {
+  private func matchStat(_ line: String, implicit: Bool, itemClass: String?, only kind: String? = nil) -> StatLine? {
     var (key, numbers) = Self.statParts(line)
     var ids = statIDs[key]
     var sign = 1.0
@@ -165,9 +169,10 @@ final class ItemDictionary {
       }
     }
     guard let ids else { return nil }
-    let kind = implicit ? "implicit." : "explicit."
+    let only = kind
+    let kind = only ?? (implicit ? "implicit." : "explicit.")
     var matching = ids.filter { $0.hasPrefix(kind) }
-    if matching.isEmpty, !implicit {
+    if matching.isEmpty, !implicit, only == nil {
       matching = ids.filter { id in ["fractured.", "crafted.", "desecrated."].contains { id.hasPrefix($0) } }
     }
     // Rune, enchantment and pseudo entries never describe a modifier rolled on the item.
@@ -178,6 +183,105 @@ final class ItemDictionary {
     }
     let value = numbers.isEmpty ? nil : sign * numbers.reduce(0, +) / Double(numbers.count)
     return StatLine(text: line, ids: matching, value: value, implicit: implicit)
+  }
+
+  private static let rollRange = "\\((-?[\\d.]+)\\s*[-–—]\\s*(-?[\\d.]+)\\)"
+
+  private static func varies(_ text: String) -> Bool {
+    guard let regex = try? NSRegularExpression(pattern: rollRange) else { return false }
+    return regex.matches(in: text, range: NSRange(text.startIndex..., in: text)).contains { match in
+      let ends = (1...2).compactMap { Range(match.range(at: $0), in: text).flatMap { Double(text[$0]) } }
+      return ends.count == 2 && ends[0] != ends[1]
+    }
+  }
+
+  /// Modifiers of a unique that can differ between copies, plus its granted skills.
+  private func uniqueStats(_ sections: [[String]], itemClass: String?) -> [StatLine] {
+    let advanced = sections.joined().contains { $0.hasPrefix("{") }
+    var result: [StatLine] = []
+    let add = { (stat: StatLine) in if !result.contains(where: { $0.ids == stat.ids }) { result.append(stat) } }
+
+    // Reads one run of lines, preferring the longest match because some modifiers span several lines.
+    let read = { (lines: [String], kind: String, keepFixed: Bool) in
+      var index = 0
+      while index < lines.count {
+        var found: StatLine?
+        var length = 1
+        for count in stride(from: min(6, lines.count - index), through: 1, by: -1) {
+          let text = lines[index..<(index + count)].joined(separator: "\n")
+          if let stat = self.matchStat(text, implicit: kind == "implicit.", itemClass: itemClass, only: kind) {
+            found = stat; length = count
+            break
+          }
+        }
+        index += length
+        guard var stat = found else { continue }
+        let unscalable = stat.text.range(of: "無法變動的值|Unscalable Value", options: .regularExpression) != nil
+        if keepFixed {
+          if unscalable || (advanced && !Self.varies(stat.text)) { stat.value = nil }
+          add(stat)
+        } else if stat.value != nil, !unscalable, !advanced || Self.varies(stat.text) {
+          add(stat)
+        }
+      }
+    }
+
+    var implicitIndex: Int?
+    if !advanced {
+      let filled = sections.indices.filter { index in
+        sections[index].contains { self.matchStat($0, implicit: false, itemClass: itemClass, only: "explicit.") != nil }
+      }
+      if filled.count >= 2, sections[filled[0]].allSatisfy({ self.matchStat($0, implicit: true, itemClass: itemClass) != nil }) {
+        implicitIndex = filled[0]
+      }
+    }
+    for (index, section) in sections.enumerated() {
+      var rest: [String] = []
+      for line in section {
+        if line.hasPrefix("賦予技能") {
+          if let skill = matchStat(line, implicit: false, itemClass: itemClass, only: "skill."), skill.value != nil { add(skill) }
+        } else if line.hasSuffix("(enchant)") {
+          read([line], "enchant.", true)
+        } else if !line.hasSuffix("(rune)") && !line.hasSuffix("(added rune)") {
+          rest.append(line)
+        }
+      }
+      if !advanced {
+        read(rest.filter { $0.hasSuffix("(implicit)") }, "implicit.", false)
+        read(rest.filter { !$0.hasSuffix("(implicit)") }, index == implicitIndex ? "implicit." : "explicit.", false)
+        continue
+      }
+      var header = ""
+      var lines: [String] = []
+      let flush = {
+        guard !lines.isEmpty else { return }
+        let name = header.components(separatedBy: "\"")[0].components(separatedBy: "—")[0].lowercased()
+        if name.contains("附魔") || name.contains("enchant") {
+          read(lines, "enchant.", true)
+        } else if name.contains("固定詞綴") || name.contains("implicit") {
+          read(lines, "implicit.", false)
+        } else if name.contains("褻瀆") || name.contains("desecrated") {
+          let before = result.count
+          read(lines, "desecrated.", true)
+          if result.count == before { read(lines, "explicit.", true) }
+        } else {
+          // Other headers, such as Vaal mutations, mark modifiers that not every copy has.
+          let ordinary = name.contains("傳奇詞綴") || name.contains("unique modifier") || name.contains("ユニーク")
+          read(lines, "explicit.", !ordinary)
+        }
+      }
+      for line in rest {
+        if line.hasPrefix("{") {
+          flush()
+          header = line
+          lines = []
+        } else if !header.isEmpty {
+          lines.append(line)
+        }
+      }
+      flush()
+    }
+    return result
   }
 
   private static func properties(_ lines: [String], corrupted: Bool) -> ItemProperties {
@@ -202,6 +306,7 @@ final class ItemDictionary {
       }
     }
     let scale = corrupted || quality >= 20 ? 1 : 1.2 / (1 + quality / 100)
+    result.raisedQuality = scale > 1
     result.physicalDPS = physical * speed * scale
     result.elementalDPS = elemental * speed
     result.defences = result.defences.mapValues { $0 * scale }
@@ -283,6 +388,15 @@ final class ItemDictionary {
     if let line = body.first(where: { $0.range(of: "^(未鑑定|Unidentified|未鑑定品)(\\s*[(（].*)?$", options: .regularExpression) != nil }) {
       item.unidentified = true
       item.unidentifiedTier = line.range(of: "\\d+", options: .regularExpression).flatMap { Int(line[$0]) }
+    }
+    if item.unique != nil, item.rarity == .unique, !item.unidentified {
+      let levelIndex = sections.firstIndex { $0[0].range(of: "^(物品等級|Item Level|アイテムレベル)\\s*[:：]", options: .regularExpression) != nil }
+      let top = Array(sections[1..<(levelIndex ?? sections.count)].joined())
+      item.properties = Self.properties(top, corrupted: item.corrupted)
+      if let line = top.first(where: { $0.range(of: "^(插槽|Sockets)\\s*[:：]", options: .regularExpression) != nil }) {
+        item.sockets = line.filter { $0 == "S" }.count
+      }
+      item.uniqueStats = uniqueStats(Array(sections[((levelIndex ?? 0) + 1)...]), itemClass: item.itemClass)
     }
     if item.rarity == .rare || item.rarity == .magic {
       let levelIndex = sections.firstIndex { $0[0].range(of: "^(物品等級|Item Level|アイテムレベル)\\s*[:：]", options: .regularExpression) != nil }
@@ -640,7 +754,70 @@ enum TradeQuery {
     var property: String?
     var stat: StatLine?
     var bound: Double?
-    var isMaximum: Bool { (stat?.value ?? 0) < 0 }
+    var lowerIsBetter: Bool?
+    /// An on/off filter from the trade site's misc group.
+    var misc: (key: String, value: Bool)?
+    var isMaximum: Bool { lowerIsBetter ?? ((stat?.value ?? 0) < 0) }
+  }
+
+  /// Optional conditions for an identified unique, all off at first. The item's own rolls are the limits.
+  static func uniqueConditions(_ item: ParsedItem) -> [Condition] {
+    guard item.unique != nil, item.rarity == .unique else { return [] }
+    var conditions: [Condition] = []
+    let category = item.itemClass.flatMap { categories[$0] } ?? ""
+    let has = { (group: Set<String>) in item.uniqueStats.contains { group.contains($0.stat) } }
+    let props = item.properties
+    let limit = { (key: String, value: Double, label: String) in
+      let bound = value.rounded(.down)
+      let note = props.raisedQuality && props.physicalDPS + props.defences.values.reduce(0, +) > 0 ? "（以 20% 品質計）" : ""
+      conditions.append(Condition(id: key, label: "\(label) \(Int(bound))\(note)", selected: false, property: key, bound: bound))
+    }
+    let dps = props.physicalDPS + props.elementalDPS
+    if category.hasPrefix("weapon."), dps > 0, has(StatRules.weaponDamage) {
+      limit(props.elementalDPS == 0 ? "pdps" : "dps", dps, props.elementalDPS == 0 ? "物理 DPS" : "DPS")
+    }
+    if category.hasPrefix("armour."), has(StatRules.armourDefence) {
+      for (key, label) in [("ar", "護甲"), ("ev", "閃避"), ("es", "能量護盾")] {
+        if let value = props.defences[key] { limit(key, value, label) }
+      }
+    }
+    for stat in item.uniqueStats {
+      let text = label(stat, sources: []).replacingOccurrences(of: "\n", with: " ")
+      let enchant = stat.ids[0].hasPrefix("enchant.")
+      let shown = enchant ? replace("\\s*\\(enchant\\)$", in: text, with: "") + "（附魔）" : text
+      conditions.append(Condition(id: stat.ids[0], label: shown, selected: false, stat: stat, bound: stat.value.map { ($0 * 100).rounded() / 100 },
+                                  lowerIsBetter: StatRules.lowerIsBetter.contains(stat.stat)))
+    }
+    if item.sockets > 0 {
+      conditions.append(Condition(id: "sockets", label: "插槽 \(item.sockets)", selected: false, property: "rune_sockets", bound: Double(item.sockets)))
+    }
+    conditions.append(Condition(id: "corrupted", label: item.corrupted ? "已汙染" : "未汙染", selected: false, misc: ("corrupted", item.corrupted)))
+    return conditions
+  }
+
+  private static func customUnique(_ item: ParsedItem, name: String, chosen: [Condition], conditions: [Condition]) -> Similar {
+    var query = named(name, base: item.base?.en)
+    var all: [[String: Any]] = []
+    var groups: [[String: Any]] = []
+    var equipment: [String: Any] = [:]
+    var misc: [String: Any] = [:]
+    for condition in chosen {
+      if let key = condition.property, let bound = condition.bound { equipment[key] = ["min": bound] }
+      if let option = condition.misc { misc[option.key] = ["option": option.value ? "true" : "false"] }
+      guard let stat = condition.stat else { continue }
+      let options: [[String: Any]] = stat.ids.map { id in
+        guard let bound = condition.bound else { return ["id": id] }
+        return ["id": id, "value": [condition.isMaximum ? "max" : "min": bound]]
+      }
+      if options.count == 1 { all += options } else { groups.append(["type": "count", "value": ["min": 1], "filters": options]) }
+    }
+    if !all.isEmpty || groups.isEmpty { groups.insert(["type": "and", "filters": all], at: 0) }
+    query["stats"] = groups
+    var filters: [String: Any] = [:]
+    if !equipment.isEmpty { filters["equipment_filters"] = ["filters": equipment] }
+    if !misc.isEmpty { filters["misc_filters"] = ["filters": misc] }
+    if !filters.isEmpty { query["filters"] = filters }
+    return Similar(query: query, summary: "自選 \(chosen.count) 項條件全部符合", conditions: conditions)
   }
 
   private static let ratios = [0.9, 0.85, 0.8]
@@ -686,6 +863,9 @@ enum TradeQuery {
   /// A search with the selected conditions. Up to `slack` of the unpinned modifiers may be missing.
   static func custom(_ item: ParsedItem, conditions: [Condition], looseness: Int, slack: Int = 0) -> Similar? {
     let chosen = conditions.filter(\.selected)
+    if let unique = item.unique {
+      return chosen.isEmpty ? nil : customUnique(item, name: unique.en, chosen: chosen, conditions: conditions)
+    }
     guard !chosen.isEmpty, var query = kind(item), var filters = query["filters"] as? [String: Any] else { return nil }
     let loose = chosen.filter { !$0.pinned }.compactMap(\.stat)
     let missing = min(slack, max(0, loose.count - 1))
@@ -884,6 +1064,8 @@ enum StatRules {
     "pseudo_total_mana": "最大魔力總和", "pseudo_total_chaos_resistance": "混沌抗性總和",
     "pseudo_increased_movement_speed": "移動速度總和",
   ]
+  /// Costs, penalties and drawbacks, where a smaller trade value is the better roll.
+  static let lowerIsBetter = set("3423694372,3639275092,752930724,388617051,3691641145,1692879867,2920970371,2590797182,227374493,1345835998,2267564181,2282052746,396200591,2905515354,3694078435,924253255")
   static let movement = "2250533757"
   static let weaponDamage = set("1509134228,1940865751,709508406,1037193709,3336890334,210067635")
   static let armourDefence = set("3484657501,53045048,4052037485,763210054,1062208444,124859000,4015621042,2451402625,3321629045,1999113824,3523867985")
