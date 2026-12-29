@@ -1785,7 +1785,7 @@ function chooseEdition(folder, edition, explicit) {
   if (edition === 'steam') return { kind: 'steam', folder };
   if (edition === 'standalone') {
     if (!existsSync(join(folder, gameApp, 'Contents/Info.plist')) || !existsSync(join(folder, 'Content.ggpk'))) {
-      throw new Error(`這個資料夾不是完整的獨立版 PoE 2（需要 ${gameApp} 和 Content.ggpk）：${folder}`);
+      throw new Error(`這個資料夾不是完整的官網版 PoE 2（需要 ${gameApp} 和 Content.ggpk）：${folder}`);
     }
     return { kind: 'standalone', folder };
   }
@@ -1846,7 +1846,7 @@ function main(args) {
     else runSteam(directory, { mode, launch }, steamEngine());
     return;
   }
-  if (mode === 'diagnose') throw new Error('獨立版請使用「檢查遊戲檔案.command」。');
+  if (mode === 'diagnose') throw new Error('官網版請使用「檢查遊戲檔案.command」。');
   const build = readBuild(directory);
   const active = join(directory, 'Content.ggpk');
   if (mode !== 'check') assertGameClosed(directory);

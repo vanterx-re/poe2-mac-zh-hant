@@ -13,7 +13,7 @@
 
 ## 下載與使用
 
-適用於搭載 Apple Silicon（M 系列晶片）、執行 macOS 13.5 以上的 Mac，支援 PoE 2 官方 Mac 獨立版與 Steam 版。
+適用於搭載 Apple Silicon（M 系列晶片）、執行 macOS 13.5 以上的 Mac，支援 PoE 2 Mac 官網版與 Steam 版。
 
 開啟後直接雙擊 啟動器.command, 先點還原啟動,再點繁中啟動
 也可以使用hant大大的啟動方式

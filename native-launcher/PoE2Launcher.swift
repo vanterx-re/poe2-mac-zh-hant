@@ -964,7 +964,7 @@ struct GameInstallRow: View {
       .buttonStyle(.plain)
       .disabled(disabled)
       .opacity(disabled ? 0.6 : 1)
-      .help("切換獨立版或 Steam 版，或選擇其他遊戲資料夾")
+      .help("切換官網版或 Steam 版，或選擇其他遊戲資料夾")
     }
   }
 }

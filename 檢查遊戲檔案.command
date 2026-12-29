@@ -37,7 +37,7 @@ is_steam_dir() {
 run_check() {
   if [[ -n "$1" ]] && is_steam_dir "$1"; then
     if [[ ! -f "$tool_root/lib/steam.mjs" ]]; then
-      print -- "這是 Steam 版的遊戲資料夾。目前的工具版本只能檢查獨立版的 Content.ggpk。"
+      print -- "這是 Steam 版的遊戲資料夾。目前的工具版本只能檢查官網版的 Content.ggpk。"
       return 1
     fi
     "$tool_root/runtime/node" "$tool_root/apply.mjs" --diagnose --edition steam --game-dir "$1" 2>&1

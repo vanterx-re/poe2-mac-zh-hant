@@ -6,7 +6,7 @@ struct GameInstall: Equatable {
     case standalone
     case steam
 
-    var label: String { self == .steam ? "Steam 版" : "獨立版" }
+    var label: String { self == .steam ? "Steam 版" : "官網版" }
   }
 
   let edition: Edition
@@ -227,7 +227,7 @@ final class GameInstallModel: ObservableObject {
     panel.allowsMultipleSelection = false
     panel.prompt = "選擇"
     panel.message = (missing ? "找不到 Path of Exile 2。" : "")
-      + "請選擇遊戲資料夾：獨立版內有 Content.ggpk，Steam 版內有 Bundles2。"
+      + "請選擇遊戲資料夾：官網版內有 Content.ggpk，Steam 版內有 Bundles2。"
     while panel.runModal() == .OK, let url = panel.url {
       if let install = GameInstallFinder.inspect(url.path) {
         select(install)
@@ -235,7 +235,7 @@ final class GameInstallModel: ObservableObject {
       }
       let alert = NSAlert()
       alert.messageText = "這個資料夾不是可用的 PoE 2 遊戲資料夾"
-      alert.informativeText = "獨立版需要「Path of Exile 2.app」和「Content.ggpk」。\nSteam 版需要「PathOfExileClient.app」和「Bundles2/_.index.bin」。"
+      alert.informativeText = "官網版需要「Path of Exile 2.app」和「Content.ggpk」。\nSteam 版需要「PathOfExileClient.app」和「Bundles2/_.index.bin」。"
       alert.addButton(withTitle: "重新選擇")
       alert.addButton(withTitle: "取消")
       if alert.runModal() != .alertFirstButtonReturn { break }
