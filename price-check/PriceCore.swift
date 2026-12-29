@@ -15,6 +15,8 @@ struct StatLine: Hashable {
   let ids: [String]
   var value: Double?
   var merged = false
+  /// True when the trade site stores the opposite sign, as with "減少" worded as "增加".
+  var negated = false
   var implicit = false
   /// 1 is the best tier. Only known with advanced descriptions.
   var tier: Int?
@@ -182,7 +184,7 @@ final class ItemDictionary {
       numbers = zip(numbers, slots).filter(\.1).map(\.0)
     }
     let value = numbers.isEmpty ? nil : sign * numbers.reduce(0, +) / Double(numbers.count)
-    return StatLine(text: line, ids: matching, value: value, implicit: implicit)
+    return StatLine(text: line, ids: matching, value: value, negated: sign < 0, implicit: implicit)
   }
 
   private static let rollRange = "\\((-?[\\d.]+)\\s*[-–—]\\s*(-?[\\d.]+)\\)"
@@ -757,7 +759,62 @@ enum TradeQuery {
     var lowerIsBetter: Bool?
     /// An on/off filter from the trade site's misc group.
     var misc: (key: String, value: Bool)?
+    /// What the player typed. Nil while the suggested limit is untouched.
+    var input: String?
     var isMaximum: Bool { lowerIsBetter ?? ((stat?.value ?? 0) < 0) }
+
+    var isEditable: Bool { property != nil || stat?.value != nil }
+    /// Limits are shown with the same sign as the modifier's text.
+    private var flipped: Bool { stat?.negated == true }
+    var shownAsMaximum: Bool { isMaximum != flipped }
+    var shownBound: String {
+      if let input { return input }
+      guard let bound else { return "" }
+      let value = flipped ? -bound : bound
+      return value == value.rounded() ? String(Int(value)) : String(value)
+    }
+    var isInvalid: Bool {
+      guard let input, !input.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+      return Self.parse(input) == nil
+    }
+
+    private static func parse(_ text: String) -> Double? {
+      let plain = (text.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? text)
+        .trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "−", with: "-")
+      guard plain.range(of: "^[-+]?(\\d+(\\.\\d*)?|\\.\\d+)$", options: .regularExpression) != nil,
+            let value = Double(plain), abs(value) < 1e9 else { return nil }
+      return value
+    }
+
+    /// Applies typed input and turns the condition on. Empty input means no limit.
+    mutating func edit(_ text: String) {
+      guard text != shownBound else { return }
+      input = text
+      selected = true
+      if text.trimmingCharacters(in: .whitespaces).isEmpty {
+        bound = nil
+      } else if let value = Self.parse(text) {
+        bound = flipped ? -value : value
+      }
+    }
+  }
+
+  private static func statFilters(_ condition: Condition) -> [[String: Any]] {
+    (condition.stat?.ids ?? []).map { id in
+      guard let bound = condition.bound else { return ["id": id] }
+      return ["id": id, "value": [condition.isMaximum ? "max" : "min": bound]]
+    }
+  }
+
+  private static func requireAll(_ conditions: [Condition]) -> [[String: Any]] {
+    var groups: [[String: Any]] = []
+    var all: [[String: Any]] = []
+    for condition in conditions where condition.stat != nil {
+      let options = statFilters(condition)
+      if options.count == 1 { all += options } else { groups.append(["type": "count", "value": ["min": 1], "filters": options]) }
+    }
+    if !all.isEmpty { groups.insert(["type": "and", "filters": all], at: 0) }
+    return groups
   }
 
   /// Optional conditions for an identified unique, all off at first. The item's own rolls are the limits.
@@ -797,21 +854,14 @@ enum TradeQuery {
 
   private static func customUnique(_ item: ParsedItem, name: String, chosen: [Condition], conditions: [Condition]) -> Similar {
     var query = named(name, base: item.base?.en)
-    var all: [[String: Any]] = []
-    var groups: [[String: Any]] = []
+    var groups = requireAll(chosen)
     var equipment: [String: Any] = [:]
     var misc: [String: Any] = [:]
     for condition in chosen {
       if let key = condition.property, let bound = condition.bound { equipment[key] = ["min": bound] }
       if let option = condition.misc { misc[option.key] = ["option": option.value ? "true" : "false"] }
-      guard let stat = condition.stat else { continue }
-      let options: [[String: Any]] = stat.ids.map { id in
-        guard let bound = condition.bound else { return ["id": id] }
-        return ["id": id, "value": [condition.isMaximum ? "max" : "min": bound]]
-      }
-      if options.count == 1 { all += options } else { groups.append(["type": "count", "value": ["min": 1], "filters": options]) }
     }
-    if !all.isEmpty || groups.isEmpty { groups.insert(["type": "and", "filters": all], at: 0) }
+    if groups.isEmpty { groups = [["type": "and", "filters": [Any]()]] }
     query["stats"] = groups
     var filters: [String: Any] = [:]
     if !equipment.isEmpty { filters["equipment_filters"] = ["filters": equipment] }
@@ -863,16 +913,16 @@ enum TradeQuery {
   /// A search with the selected conditions. Up to `slack` of the unpinned modifiers may be missing.
   static func custom(_ item: ParsedItem, conditions: [Condition], looseness: Int, slack: Int = 0) -> Similar? {
     let chosen = conditions.filter(\.selected)
+    guard !chosen.contains(where: \.isInvalid) else { return nil }
     if let unique = item.unique {
       return chosen.isEmpty ? nil : customUnique(item, name: unique.en, chosen: chosen, conditions: conditions)
     }
     guard !chosen.isEmpty, var query = kind(item), var filters = query["filters"] as? [String: Any] else { return nil }
-    let loose = chosen.filter { !$0.pinned }.compactMap(\.stat)
+    let loose = chosen.filter { !$0.pinned && $0.stat != nil }
     let missing = min(slack, max(0, loose.count - 1))
-    var groups = requireAll(chosen.filter { missing == 0 || $0.pinned }.compactMap(\.stat), looseness: looseness)
+    var groups = requireAll(chosen.filter { missing == 0 || $0.pinned })
     if missing > 0 {
-      groups.append(["type": "count", "value": ["min": loose.count - missing],
-                     "filters": loose.flatMap { stat in stat.ids.map { filter(stat, $0, looseness: looseness) } }])
+      groups.append(["type": "count", "value": ["min": loose.count - missing], "filters": loose.flatMap(statFilters)])
     }
     if groups.isEmpty { groups = [["type": "and", "filters": [Any]()]] }
     query["stats"] = groups
@@ -882,7 +932,7 @@ enum TradeQuery {
     }
     if !equipment.isEmpty { filters["equipment_filters"] = ["filters": equipment] }
     query["filters"] = filters
-    return Similar(query: query, summary: "自選 \(chosen.count) 項條件" + (missing > 0 ? "中至少 \(chosen.count - missing) 項" : "全部符合") + "，數值達 \(Int(ratios[looseness] * 100))%",
+    return Similar(query: query, summary: "自選 \(chosen.count) 項條件" + (missing > 0 ? "中至少 \(chosen.count - missing) 項" : "全部符合") + (chosen.contains { $0.input != nil } ? "" : "，數值達 \(Int(ratios[looseness] * 100))%"),
                    conditions: conditions, slack: missing, looseness: looseness)
   }
 

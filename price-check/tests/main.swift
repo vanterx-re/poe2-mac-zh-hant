@@ -431,6 +431,34 @@ check("multi-line, enchant, sockets and corrupted", extra.choices.map(\.id) == [
 check("no conditions for unidentified or typed uniques", unidentified.map(TradeQuery.uniqueConditions)?.isEmpty == true
   && dictionary.parse("金縷帽").map(TradeQuery.uniqueConditions)?.isEmpty == true)
 
+// MARK: Edited limits
+
+func edited(_ entry: (item: ParsedItem?, choices: [TradeQuery.Condition]), _ id: String, _ text: String) -> (TradeQuery.Condition, String) {
+  var choice = entry.choices.first { $0.id == id }!
+  choice.selected = false
+  choice.edit(text)
+  return (choice, json(entry.item.flatMap { TradeQuery.custom($0, conditions: [choice], looseness: 0) }))
+}
+let bootEntry = (item: boots, choices: choices)
+let life = edited(bootEntry, "pseudo.pseudo_total_life", "120")
+check("editing checks the condition and sets the limit", life.0.selected && life.1.contains("\"min\":120") && !life.1.contains("142"))
+check("edited DPS or defence", edited(bootEntry, "ev", "４００").1.contains("\"ev\":{\"min\":400}"))
+check("empty limit means any value", edited(bootEntry, "explicit.stat_3261801346", " ").1.contains("[{\"id\":\"explicit.stat_3261801346\"}]"))
+check("invalid limit blocks the search", ["abc", "1e5", "12-3", "nan"].allSatisfy { edited(bootEntry, "ev", $0).0.isInvalid && edited(bootEntry, "ev", $0).1.isEmpty })
+let penalty = edited(uniqueChoices("""
+物品種類: 魔力藥劑
+稀有度: 傳奇
+拉維安加之泉
+巨大魔力藥劑
+--------
+物品等級: 81
+--------
+{ 傳奇詞綴 }
+減少75(80-70)%恢復量
+"""), "explicit.stat_700317374", "72.5")
+check("reduced wording is edited as shown", penalty.0.shownAsMaximum && penalty.1.contains("\"min\":-72.5"))
+check("untouched limit keeps selection", { var c = choices.last!; c.edit(c.shownBound); return !c.selected }())
+
 // MARK: Long press
 
 let t0 = Date(timeIntervalSince1970: 0)

@@ -83,6 +83,11 @@ final class PriceModel: ObservableObject {
     conditions[index].selected.toggle()
   }
 
+  func edit(_ id: String, _ text: String) {
+    guard let index = conditions.firstIndex(where: { $0.id == id }) else { return }
+    conditions[index].edit(text)
+  }
+
   /// Runs one search with the conditions the player picked.
   func searchSelected() async {
     guard !loading, let searched,
@@ -331,6 +336,7 @@ struct PriceView: View {
   @ObservedObject var model: PriceModel
   let close: () -> Void
   let layout: () -> Void
+  var releaseFocus: () -> Void = {}
   @FocusState private var searching: Bool
 
   private let gold = Color(red: 0.91, green: 0.78, blue: 0.51)
@@ -449,6 +455,7 @@ struct PriceView: View {
         if !model.conditions.isEmpty {
           Spacer()
           control(model.showAdvanced ? "收合進階" : "進階", icon: model.showAdvanced ? "chevron.up" : "chevron.down") {
+            if model.showAdvanced { releaseFocus() }
             model.showAdvanced.toggle()
           }
         }
@@ -476,17 +483,19 @@ struct PriceView: View {
   @ViewBuilder private var advanced: some View {
     if model.showAdvanced {
       let count = model.conditions.filter(\.selected).count
+      let invalid = model.conditions.contains { $0.selected && $0.isInvalid }
+      let blocked = count == 0 || invalid || model.loading
       Divider()
       VStack(alignment: .leading, spacing: 8) {
         HStack {
-          Text("勾選搜尋條件").font(.system(size: 12, weight: .medium))
+          Text("勾選搜尋條件，點數值可修改").font(.system(size: 12, weight: .medium))
           Spacer()
           Text("需用滑鼠操作").font(.system(size: 11))
         }
         .foregroundStyle(.secondary)
         // Leave room for the results above so the panel fits on the screen.
         let room = min(230, max(110, (NSScreen.main?.visibleFrame.height ?? 800) - 480))
-        if CGFloat(model.conditions.count) * 23 > room {
+        if CGFloat(model.conditions.count) * 25 > room {
           ScrollView { conditionList.padding(.trailing, 8) }.frame(height: room)
         } else {
           conditionList
@@ -504,11 +513,21 @@ struct PriceView: View {
           .buttonStyle(.plain)
           .focusable(false)
         }
-        control("用所選 \(count) 項條件搜尋", prominent: true) { Task { await model.searchSelected() } }
-          .disabled(count == 0 || model.loading)
-          .opacity(count == 0 || model.loading ? 0.45 : 1)
+        HStack(spacing: 8) {
+          control("用所選 \(count) 項條件搜尋", prominent: true, action: submit)
+            .disabled(blocked)
+            .opacity(blocked ? 0.45 : 1)
+          if invalid { Text("請輸入數字").font(.system(size: 11)).foregroundStyle(.red) }
+        }
       }
     }
+  }
+
+  private func submit() {
+    guard !model.loading, model.conditions.contains(where: \.selected),
+          !model.conditions.contains(where: { $0.selected && $0.isInvalid }) else { return }
+    releaseFocus()
+    Task { await model.searchSelected() }
   }
 
   private func checkbox(_ on: Bool) -> some View {
@@ -518,29 +537,86 @@ struct PriceView: View {
   private var conditionList: some View {
     VStack(alignment: .leading, spacing: 2) {
       ForEach(model.conditions) { condition in
-        Button { model.toggle(condition.id) } label: {
-          HStack(alignment: .firstTextBaseline, spacing: 7) {
-            checkbox(condition.selected)
-            Text(condition.label)
-              .foregroundStyle(condition.selected ? Color.primary : Color.secondary)
-              .lineLimit(2)
-              .multilineTextAlignment(.leading)
-              .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 4)
-            if let bound = condition.bound {
-              Text("\(condition.isMaximum ? "≤" : "≥") \(bound.formatted(.number.precision(.fractionLength(0...1))))")
-                .font(.system(size: 11)).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+        HStack(spacing: 4) {
+          Button { model.toggle(condition.id) } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+              checkbox(condition.selected)
+              Text(condition.label)
+                .foregroundStyle(condition.selected ? Color.primary : Color.secondary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+              Spacer(minLength: 4)
             }
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
           }
-          .font(.system(size: 12))
-          .padding(.vertical, 3)
-          .contentShape(Rectangle())
+          .buttonStyle(.plain)
+          .focusable(false)
+          .accessibilityAddTraits(condition.selected ? .isSelected : [])
+          if condition.isEditable {
+            Text(condition.shownAsMaximum ? "≤" : "≥").font(.system(size: 11)).foregroundStyle(.secondary)
+            BoundField(text: condition.shownBound, label: condition.label, dimmed: !condition.selected,
+                       onChange: { model.edit(condition.id, $0) }, onSubmit: submit)
+              .frame(width: 48, height: 15)
+              .padding(.horizontal, 4)
+              .padding(.vertical, 2)
+              .background(RoundedRectangle(cornerRadius: 4).fill(.white.opacity(0.1)))
+              .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(condition.isInvalid ? Color.red : .clear))
+          }
         }
-        .buttonStyle(.plain)
-        .focusable(false)
-        .accessibilityAddTraits(condition.selected ? .isSelected : [])
+        .font(.system(size: 12))
       }
     }
+  }
+}
+
+/// A text field that may take keyboard focus from the game when clicked.
+private final class BoundTextField: NSTextField {
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+private struct BoundField: NSViewRepresentable {
+  let text: String
+  let label: String
+  let dimmed: Bool
+  let onChange: (String) -> Void
+  let onSubmit: () -> Void
+
+  final class Coordinator: NSObject, NSTextFieldDelegate {
+    var parent: BoundField
+    init(_ parent: BoundField) { self.parent = parent }
+    func controlTextDidChange(_ note: Notification) {
+      if let field = note.object as? NSTextField { parent.onChange(field.stringValue) }
+    }
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+      guard selector == #selector(NSResponder.insertNewline(_:)) else { return false }
+      parent.onSubmit()
+      return true
+    }
+  }
+
+  func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+  func makeNSView(context: Context) -> BoundTextField {
+    let field = BoundTextField(string: text)
+    field.isBordered = false
+    field.drawsBackground = false
+    field.focusRingType = .none
+    field.alignment = .right
+    field.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    field.placeholderString = "不限"
+    field.usesSingleLineMode = true
+    field.cell?.isScrollable = true
+    field.setAccessibilityLabel(label)
+    field.delegate = context.coordinator
+    return field
+  }
+
+  func updateNSView(_ field: BoundTextField, context: Context) {
+    context.coordinator.parent = self
+    if field.stringValue != text { field.stringValue = text }
+    field.textColor = dimmed ? .secondaryLabelColor : .labelColor
   }
 }
 
@@ -551,13 +627,40 @@ private final class PriceHostingView: NSHostingView<PriceView> {
 
 private final class PricePanel: NSPanel {
   var onCancel: (() -> Void)?
-  /// Only the search field may take keyboard focus from the game.
+  /// Only text fields may take keyboard focus from the game.
   var wantsKey = false
   override var canBecomeKey: Bool { wantsKey }
 
   override func sendEvent(_ event: NSEvent) {
-    if event.type == .leftMouseDown, event.locationInWindow.y > frame.height - 50, event.locationInWindow.x < frame.width - 45 { wantsKey = true }
+    if event.type == .leftMouseDown {
+      let point = event.locationInWindow
+      if point.y > frame.height - 50, point.x < frame.width - 45 {
+        wantsKey = true
+      } else if let field = Self.boundField(at: point, in: contentView) {
+        wantsKey = true
+        if !isKeyWindow { makeKey() }
+        if field.currentEditor() == nil {
+          makeFirstResponder(field)
+          field.currentEditor()?.selectAll(nil)
+          return
+        }
+      }
+    }
     super.sendEvent(event)
+  }
+
+  private static func boundField(at point: NSPoint, in view: NSView?) -> BoundTextField? {
+    guard let view, !view.isHidden else { return nil }
+    if let field = view as? BoundTextField {
+      // Include the padding drawn around the field.
+      let area = field.convert(field.bounds, to: nil).insetBy(dx: -4, dy: -2)
+      if let clip = field.enclosingScrollView, !clip.convert(clip.bounds, to: nil).contains(point) { return nil }
+      return area.contains(point) ? field : nil
+    }
+    for child in view.subviews {
+      if let field = boundField(at: point, in: child) { return field }
+    }
+    return nil
   }
   override var canBecomeMain: Bool { false }
   override func cancelOperation(_ sender: Any?) { onCancel?() }
@@ -855,7 +958,8 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     hosting = PriceHostingView(rootView: PriceView(
       model: model,
       close: { [weak self] in self?.hide() },
-      layout: { [weak self] in DispatchQueue.main.async { self?.fitPanel() } }))
+      layout: { [weak self] in DispatchQueue.main.async { self?.fitPanel() } },
+      releaseFocus: { [weak self] in DispatchQueue.main.async { self?.releaseFocus() } }))
     panel.contentView = hosting
   }
 
@@ -900,6 +1004,17 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     panel.wantsKey = true
     panel.makeKeyAndOrderFront(nil)
     model.focusSearch += 1
+    updateEscape()
+  }
+
+  /// Gives keyboard focus back to the game and leaves the panel on screen.
+  private func releaseFocus() {
+    guard panel.isKeyWindow else { return }
+    panel.makeFirstResponder(nil)
+    panel.wantsKey = false
+    // A non-activating panel only lets go of focus when it is ordered out.
+    panel.orderOut(nil)
+    panel.orderFrontRegardless()
     updateEscape()
   }
 
