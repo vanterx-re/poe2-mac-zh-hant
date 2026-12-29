@@ -1846,7 +1846,7 @@ function main(args) {
     else runSteam(directory, { mode, launch }, steamEngine());
     return;
   }
-  if (mode === 'diagnose') throw new Error('官網版請使用「檢查遊戲檔案.command」。');
+  if (mode === 'diagnose') throw new Error('官網版請使用啟動器的「檢查遊戲檔案」。');
   const build = readBuild(directory);
   const active = join(directory, 'Content.ggpk');
   if (mode !== 'check') assertGameClosed(directory);

@@ -327,8 +327,6 @@ enum UpdateInstaller {
     }
 
     let executables = [
-      "啟動器.command",
-      "檢查遊戲檔案.command",
       "runtime/node", "lib/ggpk-fileops", "\(appName)/Contents/MacOS/PoE2Launcher",
     ]
     for relative in executables {
@@ -368,7 +366,20 @@ enum UpdateInstaller {
   // Previous launchers only replace files during an update, so clean up
   // their known command scripts when the new launcher starts.
   static func removeLegacyCommands(at root: URL) {
+    // Leave development checkouts alone.
+    guard type(of: root.appendingPathComponent(".git")) == nil else { return }
     let legacy: [String: Set<String>] = [
+      "啟動器.command": [
+        "5c592a86cf7a1eed2de08704614674e2f43f568abe98617db344b21dfb2e2191",
+        "99f8d023b7f721b9219b21d6268fddae086fb10e3a37960bb56f78b2fd06139d",
+        "a1c32bff081a84043ff06d7434f0ea504c39e9fb8d5a73d6a0b343268dcf4a19",
+        "da564aa9ab974c7f329e5d53be182cb1a3496e885f13c331df93c814d6061ebb",
+      ],
+      "檢查遊戲檔案.command": [
+        "4451e7b9e05d10bb6f4cd0e0d7e671825721ba769dbf8a898b60a1b80e79d8d4",
+        "d8df803efc7b8a1f2d4c22ca0f77fae7e1e88e9b3932e03b48d44316c99e39da",
+        "e1a65c103f1c255271c86b0c86571fb5c5d91434c8af49ef6666826c8a96854b",
+      ],
       "更新工具.command": [
         "fb014c80a8fc874ad685d7371e115d6d5f6989c90be3f86fce2965bb121e10f2",
         "3cd16339f2cdcc76167bc7419f7569a921d15303ad7686b285359bf59f206aa1",
@@ -385,7 +396,7 @@ enum UpdateInstaller {
       ],
     ]
     guard type(of: root.appendingPathComponent("apply.mjs")) == S_IFREG,
-          type(of: root.appendingPathComponent("啟動器.command")) == S_IFREG else { return }
+          type(of: root.appendingPathComponent("lib/diagnose.mjs")) == S_IFREG else { return }
     for (name, hashes) in legacy {
       let url = root.appendingPathComponent(name)
       guard type(of: url) == S_IFREG,

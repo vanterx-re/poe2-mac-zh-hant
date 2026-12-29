@@ -20,8 +20,7 @@ need=(
   lib/steam.mjs
   runtime/node
   lib/ggpk-fileops
-  啟動器.command
-  檢查遊戲檔案.command
+  lib/diagnose.mjs
   'PoE2一鍵繁中啟動器.app/Contents/MacOS/PoE2Launcher'
   'PoE2一鍵繁中啟動器.app/Contents/Helpers/PoE2 查價.app/Contents/MacOS/PoE2PriceCheck'
 )
@@ -63,8 +62,6 @@ done
 # Ensure executable bits for distribution.
 cd "$stage/$folder_name"
 /bin/chmod u+x -- \
-  啟動器.command \
-  檢查遊戲檔案.command \
   native-launcher/build.sh \
   scripts/pack-release.sh \
   runtime/node \
