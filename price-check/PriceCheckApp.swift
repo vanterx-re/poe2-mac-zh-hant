@@ -72,8 +72,10 @@ final class PriceModel: ObservableObject {
   }
 
   /// Opens the advanced section now, or once the running lookup has produced it.
-  func openAdvanced() {
-    if !conditions.isEmpty { showAdvanced = true } else if loading { wantsAdvanced = true }
+  func openAdvanced() -> String {
+    if !conditions.isEmpty { showAdvanced = true; return "opened" }
+    if loading { wantsAdvanced = true; return "waiting for lookup" }
+    return "no advanced section"
   }
 
   func toggle(_ id: String) {
@@ -220,6 +222,7 @@ final class PriceModel: ObservableObject {
       slack = automatic.slack
       allowSlack = slack > 0
       showAdvanced = wantsAdvanced && !conditions.isEmpty
+      if showAdvanced { PriceLog.write("advanced section opened after lookup") }
     }
     if price == nil, rows.isEmpty, status == nil, problems.isEmpty { status = "查不到這個物品的價格。" }
     if !problems.isEmpty { status = problems.joined(separator: "\n") }
@@ -592,7 +595,7 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let center = NSWorkspace.shared.notificationCenter
     center.addObserver(self, selector: #selector(frontAppChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
     frontAppChanged()
-    PriceLog.write("started")
+    PriceLog.write("started, key state access \(CGPreflightListenEventAccess())")
     if CommandLine.arguments.contains("--from-launcher") {
       center.addObserver(self, selector: #selector(appTerminated), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
     }
@@ -757,23 +760,34 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let pasteboard = NSPasteboard.general
     let count = pasteboard.changeCount
     checkCopyKey(copied: count != clipboardCount)
-    if hold.update(down: holdingCopy, now: Date()) {
-      PriceLog.write("Control+C long press detected")
-      model.openAdvanced()
+    if hold.isActive {
+      if hold.update(keySample(), now: Date()) {
+        PriceLog.write("Control+C long press detected, \(model.openAdvanced())")
+      }
+      if let report = hold.report { PriceLog.write(report) }
     }
     // The new text can arrive a moment after the count changes, so try again on the next tick.
     guard count != clipboardCount, let text = pasteboard.string(forType: .string) else { return }
     clipboardCount = count
     let item = model.dictionary.parse(text).flatMap { $0.fromGame ? $0 : nil }
     // Holding the keys can make the game copy the same item again.
-    if item != nil, hold.isRepeat(text, now: Date()) { return }
+    if item != nil, !panel.isKeyWindow {
+      let repeated = hold.isRepeat(text, keys: keySample(), now: Date())
+      if let report = hold.report { PriceLog.write(report) }
+      if repeated { return }
+    }
     log(text, item)
     guard let item else { return }
     Task { await display(item, at: NSEvent.mouseLocation, started: Date()) }
   }
 
-  private var holdingCopy: Bool {
-    copyKeyDown && !panel.isKeyWindow && CGEventSource.flagsState(.combinedSessionState).contains(.maskControl)
+  private func keySample() -> KeySample {
+    let state = CGEventSourceStateID.combinedSessionState
+    let control = CGEventSource.flagsState(state).contains(.maskControl)
+      || CGEventSource.flagsState(.hidSystemState).contains(.maskControl)
+    return KeySample(control: control, c: CGEventSource.keyState(state, key: CGKeyCode(kVK_ANSI_C)),
+                     presses: CGEventSource.counterForEventType(state, eventType: .keyDown),
+                     releases: CGEventSource.counterForEventType(state, eventType: .keyUp))
   }
 
   /// Says so when the copy shortcut was pressed but the game copied nothing.

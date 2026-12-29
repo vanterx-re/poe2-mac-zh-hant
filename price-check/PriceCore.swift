@@ -984,39 +984,70 @@ struct Rates {
   func amount(_ value: Double, in unit: String) -> Double { value / (divine[unit] ?? 1) }
 }
 
-/// Tracks one hold of ⌃C. Fed by polling the key state.
+/// What can be read about the keyboard without any permission.
+struct KeySample {
+  var control: Bool
+  /// macOS hides the state of letter keys unless Input Monitoring is allowed, so this is often false.
+  var c: Bool
+  /// Counts of all key presses and releases, without saying which key.
+  var presses: UInt32 = 0
+  var releases: UInt32 = 0
+}
+
+/// Tracks one hold of ⌃C, starting when the game copies an item.
+/// When C cannot be seen, it counts as held while Control stays down and no key has been released.
 struct CopyHold {
   static let duration: TimeInterval = 1
-  private var pressedAt: Date?
-  private var copied: String?
+  private var start: (at: Date, keys: KeySample)?
+  private var copied = ""
+  private var sawC = false
   private var fired = false
-  /// A copy seen just before the key was seen down.
-  private var early: (text: String, at: Date)?
+  private var repeats = 0
+  private(set) var report: String?
 
-  /// Returns true once per hold, when the keys have been down long enough after a copy.
-  mutating func update(down: Bool, now: Date) -> Bool {
-    guard down else {
-      pressedAt = nil; copied = nil; fired = false
+  var isActive: Bool { start != nil }
+
+  private func ended(_ keys: KeySample) -> String? {
+    guard let start else { return nil }
+    if !keys.control { return "Control released" }
+    if sawC { return keys.c ? nil : "C released" }
+    return keys.releases != start.keys.releases ? "key released" : nil
+  }
+
+  private mutating func finish(_ keys: KeySample, now: Date, reason: String) {
+    guard let start else { return }
+    report = "hold \(Int(now.timeIntervalSince(start.at) * 1000)) ms, ended: \(reason), Control seen, C \(sawC ? "seen" : "not seen"), "
+      + "repeats \(repeats), key events +\(keys.presses &- start.keys.presses)/-\(keys.releases &- start.keys.releases), long press \(fired ? "yes" : "no")"
+    self.start = nil
+  }
+
+  /// Returns true once per hold. `report` is set when a hold ends.
+  mutating func update(_ keys: KeySample, now: Date) -> Bool {
+    report = nil
+    guard let start else { return false }
+    if keys.c, keys.control { sawC = true }
+    if let reason = ended(keys) {
+      finish(keys, now: now, reason: reason)
       return false
     }
-    if pressedAt == nil {
-      pressedAt = now
-      if let early, now.timeIntervalSince(early.at) < 0.3 { copied = early.text }
-      early = nil
-    }
-    guard !fired, copied != nil, let pressedAt, now.timeIntervalSince(pressedAt) >= Self.duration else { return false }
+    guard !fired, now.timeIntervalSince(start.at) >= Self.duration else { return false }
     fired = true
     return true
   }
 
   /// Records a copied item. Returns true when it only repeats the item copied during this same hold.
-  mutating func isRepeat(_ text: String, now: Date) -> Bool {
-    guard pressedAt != nil else {
-      early = (text, now)
-      return false
+  mutating func isRepeat(_ text: String, keys: KeySample, now: Date) -> Bool {
+    report = nil
+    if start != nil {
+      if copied == text { repeats += 1; return true }
+      finish(keys, now: now, reason: "other item")
     }
-    if copied == text { return true }
+    guard keys.control else { report = "hold not started: Control not seen, C \(keys.c ? "seen" : "not seen")"; return false }
+    start = (now, keys)
     copied = text
+    sawC = keys.c
+    fired = false
+    repeats = 0
     return false
   }
 }
