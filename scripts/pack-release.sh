@@ -17,6 +17,7 @@ need=(
   lib/custom-effects.mjs
   lib/additional-effects.mjs
   lib/fonts.mjs
+  lib/steam.mjs
   runtime/node
   lib/ggpk-fileops
   啟動器.command
@@ -46,12 +47,15 @@ done
 
 # Copy tree except VCS, dist staging, and local junk.
 /usr/bin/rsync -a \
-  --exclude '.git/' \
+  --exclude '.git' \
   --exclude '.DS_Store' \
   --exclude 'dist/' \
   --exclude '/.poe2-update.*' \
   --exclude '*.ggpk' \
   --exclude '*.ggpk.*' \
+  --exclude '.poe2-zh-Hant-steam/' \
+  --exclude '_.index*.bin' \
+  --exclude '*.bundle.bin' \
   --exclude '*.zip' \
   --exclude 'poe2_production_Config.ini' \
   "$tool_root/" "$stage/$folder_name/"

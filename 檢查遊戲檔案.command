@@ -26,7 +26,23 @@ if [[ ! -x "$tool_root/runtime/node" ]]; then
   exit 1
 fi
 
+# Steam 版（散裝 Bundles2）交給 apply.mjs 做唯讀檢查。
+is_steam_dir() {
+  [[ -d "$1" && ! -e "$1/Content.ggpk" && ! -e "$1/Path of Exile 2.app" ]] || return 1
+  [[ -e "$1/PathOfExileClient.app" || -e "$1/Bundles2/_.index.bin" ]] && return 0
+  local manifest="${1:A:h:h}/appmanifest_2694490.acf"
+  [[ -f "$manifest" ]] && /usr/bin/grep -qF "\"${1:t}\"" "$manifest"
+}
+
 run_check() {
+  if [[ -n "$1" ]] && is_steam_dir "$1"; then
+    if [[ ! -f "$tool_root/lib/steam.mjs" ]]; then
+      print -- "這是 Steam 版的遊戲資料夾。目前的工具版本只能檢查獨立版的 Content.ggpk。"
+      return 1
+    fi
+    "$tool_root/runtime/node" "$tool_root/apply.mjs" --diagnose --edition steam --game-dir "$1" 2>&1
+    return $?
+  fi
   "$tool_root/runtime/node" --input-type=module - "$@" <<'JS'
 import fs from 'node:fs';
 import os from 'node:os';
@@ -192,9 +208,18 @@ if [[ "$launcher" == true ]]; then
   exit $?
 fi
 
+if (( $# == 0 )) && [[ ! -e "$HOME/Library/Application Support/Path of Exile 2" && -f "$tool_root/lib/steam.mjs" ]]; then
+  steam_dirs=("${(@f)$("$tool_root/runtime/node" --input-type=module -e \
+    'const m = await import(process.argv[1]); console.log(m.findSteamInstalls().join("\n"))' \
+    "$tool_root/lib/steam.mjs" 2>/dev/null)}")
+  if (( ${#steam_dirs} == 1 )) && [[ -n "${steam_dirs[1]}" ]]; then
+    set -- "${steam_dirs[1]}"
+  fi
+fi
+
 if (( $# == 0 )) && [[ ! -e "$HOME/Library/Application Support/Path of Exile 2" ]]; then
   print -- "找不到預設遊戲資料夾，請選擇外接硬碟上的遊戲資料夾。"
-  selected=$(/usr/bin/osascript -e 'activate' -e 'POSIX path of (choose folder with prompt "請選擇含有 Content.ggpk 的遊戲資料夾")' 2>/dev/null) || exit 1
+  selected=$(/usr/bin/osascript -e 'activate' -e 'POSIX path of (choose folder with prompt "請選擇含有 Content.ggpk 或 Bundles2 的遊戲資料夾")' 2>/dev/null) || exit 1
   set -- "$selected"
 fi
 

@@ -9,11 +9,11 @@
 
 
 
-> **使用風險與後果自負。** 這是會修改本機 `Content.ggpk` 的獨立社群工具。GGG 得依使用條款限制帳號存取、停權或終止帳號。若發生帳號處置、檔案損毀或資料遺失，使用者須自行承擔後果。在適用法律允許的範圍內，作者與貢獻者對上述後果的責任予以排除。 [免責聲明](免責聲明.md) · [GGG 官方使用條款](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy)
+> **使用風險與後果自負。** 這是會修改本機 `Content.ggpk`（Steam 版為 `Bundles2/_.index.bin`）的獨立社群工具。GGG 得依使用條款限制帳號存取、停權或終止帳號。若發生帳號處置、檔案損毀或資料遺失，使用者須自行承擔後果。在適用法律允許的範圍內，作者與貢獻者對上述後果的責任予以排除。 [免責聲明](免責聲明.md) · [GGG 官方使用條款](https://www.pathofexile.com/legal/terms-of-use-and-privacy-policy)
 
 ## 下載與使用
 
-適用於搭載 Apple Silicon（M 系列晶片）、執行 macOS 13.5 以上的 Mac，並使用安裝在預設位置的 PoE 2 官方 Mac 獨立版。
+適用於搭載 Apple Silicon（M 系列晶片）、執行 macOS 13.5 以上的 Mac，支援 PoE 2 官方 Mac 獨立版與 Steam 版。
 
 開啟後直接雙擊 啟動器.command, 先點還原啟動,再點繁中啟動
 也可以使用hant大大的啟動方式

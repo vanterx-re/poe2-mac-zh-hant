@@ -181,6 +181,7 @@ final class LauncherModel: ObservableObject {
   @Published private(set) var isRunning = false
   @Published var showingCustom = false
   @Published var savedCustom = SavedCustomOptimization.load()
+  let game = GameInstallModel()
 
   func saveCustom(_ settings: SavedCustomOptimization) {
     settings.save()
@@ -249,7 +250,17 @@ final class LauncherModel: ObservableObject {
       let candidate = URL(fileURLWithPath: env, isDirectory: true)
       if isToolRoot(candidate) { return candidate }
     }
-    if let remembered = rememberedToolRoot { return remembered }
+    if let remembered = rememberedToolRoot {
+      // An older copy remembered by another launcher cannot handle Steam.
+      let parent = Bundle.main.bundleURL.deletingLastPathComponent()
+      let marker = "lib/steam.mjs"
+      if !FileManager.default.fileExists(atPath: remembered.appendingPathComponent(marker).path),
+         Bundle.main.bundleURL.pathExtension == "app", isToolRoot(parent),
+         FileManager.default.fileExists(atPath: parent.appendingPathComponent(marker).path) {
+        return parent
+      }
+      return remembered
+    }
 
     // Prefer: folder containing PoE2一鍵繁中啟動器.app (fails under App Translocation)
     let bundleURL = Bundle.main.bundleURL
@@ -335,7 +346,7 @@ final class LauncherModel: ObservableObject {
     panel.canChooseFiles = false
     panel.canChooseDirectories = true
     panel.allowsMultipleSelection = false
-    panel.message = "請選擇含有 Content.ggpk 的遊戲資料夾"
+    panel.message = "請選擇含有 Content.ggpk 或 Bundles2 的遊戲資料夾"
     panel.prompt = "檢查"
     panel.directoryURL = URL(fileURLWithPath: "/Volumes", isDirectory: true)
     if panel.runModal() == .OK, let url = panel.url {
@@ -353,8 +364,18 @@ final class LauncherModel: ObservableObject {
     guard !isRunning, !LauncherUpdater.shared.isUpdating else { return }
     let isCustom = action == .playCustom || action == .playJapaneseFullCustom
     if isCustom && customOptions.isEmpty { return }
+    var target = diagnosticDirectory
+    var editionArguments: [String] = []
+    if target == nil {
+      guard let install = game.require() else { return }
+      if action == .diagnose {
+        if !install.arguments.isEmpty { target = install.path }
+      } else {
+        editionArguments = install.arguments
+      }
+    }
     let arguments = action.arguments + (isCustom ? ["--custom-effects", customOptions.joined(separator: ",")] : [])
-      + (action == .diagnose ? diagnosticDirectory.map { [$0] } ?? [] : [])
+      + (action == .diagnose ? target.map { [$0] } ?? [] : editionArguments)
 
     var root = toolRoot
     if root == nil {
@@ -533,6 +554,7 @@ struct ContentView: View {
       background
       VStack(spacing: 12) {
         brand
+        GameInstallRow(game: model.game, disabled: model.isRunning || updater.isUpdating)
         actions
         if ChineseInputHelper.isAvailable {
           ChineseInputControls()
@@ -560,7 +582,11 @@ struct ContentView: View {
       updater.checkOnStartup(model)
       DispatchQueue.main.async {
         ChineseInputHelper.shared.rememberMainWindow()
+        model.game.askOnFirstLaunch()
       }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      if !model.isRunning { model.game.refresh() }
     }
     .sheet(isPresented: $model.showingCustom) {
       CustomOptimizationView(save: { settings in
@@ -889,6 +915,58 @@ struct ContentView: View {
     }
   }
 
+}
+
+struct GameInstallRow: View {
+  @ObservedObject var game: GameInstallModel
+  let disabled: Bool
+
+  private let ink = Color(red: 0x14 / 255, green: 0x35 / 255, blue: 0x2f / 255)
+  private let jade = Color(red: 0x1f / 255, green: 0x6b / 255, blue: 0x5a / 255)
+  private let danger = Color(red: 0x8a / 255, green: 0x4a / 255, blue: 0x3a / 255)
+
+  private var text: String {
+    if let current = game.current { return "目前版本：\(current.label)" }
+    return game.installs.isEmpty ? "找不到 Path of Exile 2" : "請選擇遊戲版本"
+  }
+
+  private var missing: Bool { game.current == nil && game.installs.isEmpty }
+
+  var body: some View {
+    HStack(spacing: 8) {
+      Text(text)
+        .font(.system(size: 13, weight: .semibold))
+        .foregroundStyle(missing ? danger : ink)
+        .lineLimit(1)
+        .help(game.current?.path ?? "")
+      Button {
+        game.refresh()
+        if missing {
+          game.pickFolder(missing: true)
+        } else {
+          GameInstallMenu(model: game).show()
+        }
+      } label: {
+        HStack(spacing: 4) {
+          Text(missing ? "選擇資料夾…" : game.current == nil ? "選擇" : "切換")
+          if !missing {
+            Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+          }
+        }
+        .font(.system(size: 12, weight: .semibold))
+        .foregroundStyle(jade)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(Color.white.opacity(0.75)))
+        .overlay(Capsule().stroke(jade.opacity(0.3), lineWidth: 1))
+        .contentShape(Capsule())
+      }
+      .buttonStyle(.plain)
+      .disabled(disabled)
+      .opacity(disabled ? 0.6 : 1)
+      .help("切換獨立版或 Steam 版，或選擇其他遊戲資料夾")
+    }
+  }
 }
 
 @MainActor
