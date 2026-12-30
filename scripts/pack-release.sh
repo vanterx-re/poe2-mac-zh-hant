@@ -10,6 +10,10 @@ folder_name='PoE2-一鍵繁中'
 stage="$out_dir/.stage-$folder_name"
 zip_path="$out_dir/PoE2-Mac-ZhHant.zip"
 
+if [[ -x "$tool_root/scripts/build-controller-runtime.sh" ]] && [[ -f "$tool_root/controller-runtime/Makefile" ]]; then
+  "$tool_root/scripts/build-controller-runtime.sh"
+fi
+
 need=(
   apply.mjs
   native-launcher/LauncherUpdater.swift

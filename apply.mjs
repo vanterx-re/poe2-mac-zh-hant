@@ -13,6 +13,8 @@ import { additionalOptionsFor } from './lib/additional-effects.mjs';
 import { collectCustomEffects, customEffectOptions, customEffectsVersion, isPlayerSkill,
   parseCustomEffects, transformCustomEffect } from './lib/custom-effects.mjs';
 import { diagnoseSteam, findSteamInstalls, looksLikeSteam, openLooseStorage, runSteam, steamGameApp } from './lib/steam.mjs';
+import { disableControllerSupport, enableControllerSupport } from './lib/controller/runtime.mjs';
+import { launchStandaloneWithOptionalController } from './lib/controller/launch-standalone.mjs';
 
 const gameApp = 'Path of Exile 2.app';
 const defaultGameDirectory = join(homedir(), 'Library/Application Support/Path of Exile 2');
@@ -1663,8 +1665,7 @@ function switchSnapshot(directory, active, build, entry, current, target) {
 }
 
 function launchGame(directory, locale, skipPatch) {
-  const flags = [skipPatch ? '--nopatch' : null, `--language=${locale}`].filter(Boolean);
-  execFileSync('/usr/bin/open', ['-a', join(directory, gameApp), '--args', ...flags]);
+  launchStandaloneWithOptionalController(directory, locale, skipPatch);
   console.log('已開啟 Path of Exile 2。若啟動器顯示 Launch，請按下繼續。');
 }
 
@@ -1811,7 +1812,14 @@ function main(args) {
         `--custom-effects LIST  套用繁中與自選特效優化，以逗號分隔：${Object.entries(customEffectOptions).map(([key, label]) => `${key}=${label}`).join('、')}\n` +
         '--mode english-slot-filter-safe|japanese-slot  補丁模式（預設 english-slot-filter-safe）\n' +
         '--game-dir PATH  指定含有 Path of Exile 2.app 和 Content.ggpk 的目錄，或 Steam 版的遊戲目錄\n' +
-        '--edition standalone|steam  指定並驗證遊戲版本類型');
+        '--edition standalone|steam  指定並驗證遊戲版本類型\n' +
+        '--controller on|off  開啟或關閉手把支援（會調整 Steam 啟動參數；請先結束 Steam）');
+      return;
+    }
+    if (argument === '--controller' && ['on', 'off'].includes(args[position + 1])) {
+      const value = args[++position];
+      if (value === 'on') enableControllerSupport();
+      else disableControllerSupport();
       return;
     }
     if (['--play', '--restore', '--check', '--diagnose'].includes(argument)) {

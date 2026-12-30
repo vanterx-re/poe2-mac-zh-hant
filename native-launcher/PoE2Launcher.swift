@@ -557,6 +557,7 @@ struct ContentView: View {
         if PriceCheckHelper.shared.isAvailable {
           PriceCheckControls()
         }
+        ControllerSupportControls(model: model)
         statusRow
         logPanel
       }

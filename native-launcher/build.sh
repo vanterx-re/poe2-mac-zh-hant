@@ -20,6 +20,7 @@ print -- "Building native launcher → $app_path"
   "$script_dir/ChineseInputHelper.swift" \
   "$script_dir/PriceCheckHelper.swift" \
   "$script_dir/GameInstall.swift" \
+  "$script_dir/ControllerSupportHelper.swift" \
   -sdk "$sdk" \
   -target "$target" \
   -parse-as-library \
