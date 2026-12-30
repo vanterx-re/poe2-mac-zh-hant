@@ -200,6 +200,7 @@ void xd_start_game(const char *game_dir, gb_decompress_fn decompress, gb_memsize
         gb_t *g = gb_open(dir, decompress, memsize, why, sizeof why);
         free(dir);
         if (!g) { zhctl_log("rumble: can't read the game's data (%s): effects won't vibrate", why); return; }
+        zhctl_log("rumble: reading clips from %s", gb_source(g));
         size_t size = 0;
         uint8_t *table = gb_read(g, "Data/Balance/HapticEvents.datc64", &size);
         enum { CAP = 512 };
@@ -216,11 +217,13 @@ void xd_start_game(const char *game_dir, gb_decompress_fn decompress, gb_memsize
             else skipped++;
             free(wav);
         }
-        zhctl_log("rumble: game data: %zu files indexed, %d haptic events' clips, %d skipped (other formats, as on Windows)",
-               gb_files(g), npaths, skipped);
+        zhctl_log("rumble: game data: %zu files indexed from %s, %d haptic events' clips, %d skipped (other formats, as on Windows)",
+               gb_files(g), gb_source(g), npaths, skipped);
+        char loaded[64];
+        snprintf(loaded, sizeof loaded, "the game's data in %s", gb_source(g));
         gb_close(g);
         free(paths);
-        if (all) publish(all, n, "the game's data", t);
+        if (all) publish(all, n, loaded, t);
     });
 }
 

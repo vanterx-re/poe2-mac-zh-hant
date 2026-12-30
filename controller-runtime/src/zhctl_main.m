@@ -44,7 +44,8 @@
 
 // ---------- Log ----------
 // Rumble clips: read from the game's own data with its own Oodle decompressor, in the background. The game folder is
-// four levels above the executable (<game>/PathOfExileClient.app/Contents/MacOS/Path of Exile 2).
+// four levels above the executable (Steam: <game>/PathOfExileClient.app/Contents/MacOS/Path of Exile 2; standalone:
+// <game>/Path of Exile 2.app/Contents/MacOS/Path of Exile 2). Both folders hold Bundles2 or Content.ggpk.
 static void start_clips(const targets_t *t, uint64_t slide) {
     if (!t->fn[ZH_SIG_OODLE_DECOMPRESS] || !t->fn[ZH_SIG_OODLE_MEMSIZE]) {
         if (!getenv("POE2_CONTROLLER_HAPTICS_DIR")) { zhctl_log("rumble clips unavailable: the game's decompressor wasn't found"); return; }

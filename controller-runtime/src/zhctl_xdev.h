@@ -20,7 +20,7 @@
 
 #include "zhctl_bundles.h"
 
-// Reads the clips from the game's data (<game folder>/Bundles2) in the background; once.
+// Reads the clips from the game's data (Bundles2 files, or Content.ggpk on the standalone client) in the background; once.
 void xd_start_game(const char *game_dir, gb_decompress_fn decompress, gb_memsize_fn memsize);
 void xd_start(void);  // tests: clips from the WAV folder POE2_CONTROLLER_HAPTICS_DIR instead
 void xd_play(uint32_t pad, const uint8_t *row, float intensity, float pan);
