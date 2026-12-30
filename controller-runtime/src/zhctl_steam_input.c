@@ -51,6 +51,14 @@ static _Atomic int status; // 0 not tried, 2 starting (in the background), 1 rea
 static double next_try;   // when to try again while Steam isn't up yet
 static uint64_t set;      // action set handle
 static double next_resolve;
+// The official client only opens Steam when Steam itself started it. The standalone client never does, so Steam Input
+// stays unavailable unless this library opens Steam for app 2694490 after the game has finished starting.
+static int steam_launch;          // 0 unknown, 1 started by Steam, 2 standalone
+static bool opened_steam;         // this library called SteamAPI_InitFlat
+static double standalone_since;
+static double next_standalone_init;
+static int (*steam_init_flat)(char *);
+static void (*steam_run_callbacks)(void);
 
 // Engine buttons (pads.h): byte, bit.
 static const struct { const char *name; uint8_t byte, bit; } BUTTONS[] = {
@@ -111,6 +119,35 @@ static void slow(const char *what, double since) {
     if (ms > 30) zhctl_log("steam input: %s took %.0f ms on the game's thread", what, ms);
 }
 
+static bool started_by_steam(void) {
+    const char *app = getenv("SteamAppId"), *game = getenv("SteamGameId");
+    return (app && *app) || (game && *game);
+}
+
+// Standalone only. Steam launches already have SteamAppId, and the game opens Steam itself. Calling InitFlat here
+// does not set that variable before the game starts, so the standalone client is not sent through Steam.
+static void open_steam_for_standalone(void) {
+    if (!steam_launch) steam_launch = started_by_steam() ? 1 : 2;
+    if (steam_launch != 2 || opened_steam) return;
+    double t = now();
+    if (!standalone_since) { standalone_since = t; return; }
+    if (t - standalone_since < 2.0 || t < next_standalone_init) return;
+    next_standalone_init = t + 2.0;
+    if (!steam_init_flat) steam_init_flat = dlsym(RTLD_DEFAULT, "SteamAPI_InitFlat");
+    if (!steam_run_callbacks) steam_run_callbacks = dlsym(RTLD_DEFAULT, "SteamAPI_RunCallbacks");
+    if (!steam_init_flat) { zhctl_log("steam input: SteamAPI_InitFlat not found"); return; }
+    setenv("SteamAppId", "2694490", 1);
+    setenv("SteamGameId", "2694490", 1);
+    char err[1024] = {0};
+    int rc = steam_init_flat(err);
+    if (rc == 0) {
+        opened_steam = true;
+        zhctl_log("steam input: opened Steam for the standalone client");
+    } else {
+        zhctl_log("steam input: standalone Steam init failed (%d)%s%s", rc, err[0] ? ": " : "", err);
+    }
+}
+
 // Steam is initialised by the game a little after the library loads: try until the interface exists. Init and the
 // action manifest (Steam reads and applies the layouts) run on a background queue, as they can take long; no other
 // Steam Input call is made until they finish.
@@ -122,7 +159,8 @@ static bool ready(void) {
     next_try = t + 0.5;
     static bool have_api;
     if (!have_api && !(have_api = resolve_api())) { atomic_store(&status, -1); return false; }
-    if (!(si = api.iface())) return false;  // not yet
+    if (!(si = api.iface())) { open_steam_for_standalone(); si = api.iface(); }
+    if (!si) return false;  // not yet
     static char path[PATH_MAX];
     if (!manifest_path(path)) { zhctl_log("steam input: can't locate the library's folder"); atomic_store(&status, -1); return false; }
     atomic_store(&status, 2);
@@ -251,6 +289,8 @@ static void diagnose(const si_pad_t *p) {
 
 int si_poll(si_pad_t *out, int max) {
     if (!ready()) return -1;
+    // The standalone client does not pump Steam callbacks. Steam Input needs them once this library opened Steam.
+    if (opened_steam && steam_run_callbacks) steam_run_callbacks();
     double t = now();
     api.run_frame(si, true);
     uint64_t h[SI_MAX];
