@@ -66,9 +66,7 @@ enum LauncherAction: String {
   case restore
   case diagnose
   case play
-  case playOptimized
   case playJapaneseFull
-  case playJapaneseFullOptimized
   case playCustom
   case playJapaneseFullCustom
 
@@ -81,9 +79,7 @@ enum LauncherAction: String {
     case .restore: return ["--restore"]
     case .diagnose: return []
     case .play: return ["--play"]
-    case .playOptimized: return ["--play", "--optimize-effects"]
     case .playJapaneseFull: return ["--play", "--mode", "japanese-slot"]
-    case .playJapaneseFullOptimized: return ["--play", "--mode", "japanese-slot", "--optimize-effects"]
     case .playCustom: return ["--play"]
     case .playJapaneseFullCustom: return ["--play", "--mode", "japanese-slot"]
     }
@@ -94,9 +90,7 @@ enum LauncherAction: String {
     case .restore: return "還原原版（更新遊戲用）"
     case .diagnose: return "檢查遊戲檔案"
     case .play: return "蓋英文中文化（市集英文）"
-    case .playOptimized: return "蓋英文中文化＋特效優化（市集英文）"
     case .playJapaneseFull: return "蓋日文全中文化（市集日文）"
-    case .playJapaneseFullOptimized: return "蓋日文全中文化＋特效優化（市集日文）"
     case .playCustom: return "蓋英文中文化＋自訂特效優化（市集英文）"
     case .playJapaneseFullCustom: return "蓋日文全中文化＋自訂特效優化（市集日文）"
     }
@@ -125,12 +119,14 @@ struct CustomEffectOption: Identifiable {
     .init(id: "character", title: "減少角色增益與日常小效果", detail: "精簡增益、升級與水花效果，並關閉腳步粒子。"),
     .init(id: "moderate", title: "溫和減少技能裝飾粒子", detail: "適度減少煙霧、火花與碎屑，保留技能主體和範圍提示。"),
     .init(id: "decals", title: "減少玩家技能的地面痕跡", detail: "減少燒焦、刮痕等裝飾痕跡，保留怪物的攻擊提示。"),
+    .init(id: "floors", title: "減少地面效果", detail: "減少燃燒、冰緩等地面與火焰牆的多餘粒子，保留範圍提示。與技能粒子分開。"),
     .init(id: "vegetation", title: "減少場景裝飾草地與小植物", detail: "隱藏部分不影響通行的草地、花朵與落葉。"),
     .init(id: "wind", title: "關閉玩家技能的風場效果", detail: "關閉玩家技能使周圍草地與裝飾物晃動的效果。"),
     .init(id: "lights", title: "減少場景裝飾火光的動態光源", detail: "移除小蠟燭的微弱光源，縮小火把、火盆等裝飾光源的範圍；保留角色與怪物攻擊的照明。"),
   ]
 
   static let scenePreset = scene + additional.filter { ["distortion", "league", "vegetation", "lights"].contains($0.id) }
+  static let suggestedIDs = scenePreset.map(\.id) + ["basic", "floors"]
   static let all = scene + additional
   static let allIDs = all.map(\.id) + ["basic", "skills"]
 }
@@ -146,7 +142,9 @@ struct SavedCustomOptimization {
     let options = (CustomEffectOption.allIDs).filter { values.contains($0) }
     guard !options.isEmpty, !(values.contains("basic") && values.contains("skills")) else { return nil }
     return SavedCustomOptimization(
-      japanese: defaults.bool(forKey: "customOptimization.japanese"),
+      japanese: defaults.object(forKey: "customOptimization.japanese") == nil
+        ? true
+        : defaults.bool(forKey: "customOptimization.japanese"),
       options: options
     )
   }
@@ -742,15 +740,6 @@ struct ContentView: View {
       .disabled(model.isRunning)
 
       Button {
-        model.run(.playOptimized)
-      } label: {
-        actionLabel(.playOptimized)
-      }
-      .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
-      .disabled(model.isRunning)
-      .help("套用繁中，並減少部分技能的裝飾性粒子特效；保留主要技能與範圍提示。")
-
-      Button {
         model.run(.playJapaneseFull)
       } label: {
         actionLabel(.playJapaneseFull)
@@ -758,15 +747,6 @@ struct ContentView: View {
       .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
       .disabled(model.isRunning)
       .help("將日文版替換為繁體中文，物品名稱也會顯示中文。")
-
-      Button {
-        model.run(.playJapaneseFullOptimized)
-      } label: {
-        actionLabel(.playJapaneseFullOptimized)
-      }
-      .buttonStyle(PlayButtonStyle(brass: brass, brassDeep: brassDeep, disabled: model.isRunning))
-      .disabled(model.isRunning)
-      .help("將日文版替換為繁體中文，物品名稱也會顯示中文，並減少部分技能的裝飾性粒子特效。")
 
       Button {
         model.showingCustom = true
@@ -811,6 +791,7 @@ struct ContentView: View {
     let names = settings.options.map { id -> String in
       if id == "basic" { return "基本技能特效優化" }
       if id == "skills" { return "技能粒子只保留主要輪廓" }
+      if id == "floors" { return "減少地面效果" }
       return CustomEffectOption.all.first(where: { $0.id == id })?.title ?? id
     }
     return "使用已儲存的設定啟動遊戲：" + names.joined(separator: "、")
@@ -1040,12 +1021,14 @@ final class CustomOptimizationDraft: ObservableObject {
   init() {
     let defaults = UserDefaults.standard
     let saved = defaults.string(forKey: "customOptimization.options")
-      ?? "delirium,blood,bloom,environment,darkness,skills"
+      ?? CustomEffectOption.suggestedIDs.joined(separator: ",")
     let valid = Set(CustomEffectOption.allIDs)
     var values = Set(saved.split(separator: ",").map(String.init)).intersection(valid)
     if values.contains("basic") && values.contains("skills") { values.remove("basic") }
     selected = values
-    useJapanese = defaults.bool(forKey: "customOptimization.japanese")
+    useJapanese = defaults.object(forKey: "customOptimization.japanese") == nil
+      ? true
+      : defaults.bool(forKey: "customOptimization.japanese")
   }
 }
 
@@ -1065,6 +1048,15 @@ struct CustomOptimizationView: View {
 
   private var orderedOptions: [String] {
     (CustomEffectOption.allIDs).filter { selected.contains($0) }
+  }
+
+  private var leftColumnOptions: [CustomEffectOption] {
+    let lights = CustomEffectOption.all.filter { $0.id == "lights" }
+    return Array(CustomEffectOption.all.prefix(8)) + lights
+  }
+
+  private var rightColumnOptions: [CustomEffectOption] {
+    CustomEffectOption.all.dropFirst(8).filter { $0.id != "lights" }
   }
 
   private func optionList(_ options: [CustomEffectOption]) -> some View {
@@ -1122,13 +1114,13 @@ struct CustomOptimizationView: View {
           selected = Set(CustomEffectOption.all.map(\.id) + ["skills"])
         }
         Button("建議優化") {
-          selected = Set(CustomEffectOption.scenePreset.map(\.id) + ["basic"])
+          selected = Set(CustomEffectOption.suggestedIDs)
         }
         Button("只優化場景") {
           selected = Set(CustomEffectOption.scenePreset.map(\.id))
         }
         Button("基本優化") {
-          selected = ["basic"]
+          selected = ["basic", "floors"]
         }
         Button("全部取消") {
           selected = []
@@ -1138,8 +1130,8 @@ struct CustomOptimizationView: View {
       Divider()
 
       HStack(alignment: .top, spacing: 24) {
-        optionList(Array(CustomEffectOption.all.prefix(8)))
-        optionList(Array(CustomEffectOption.all.dropFirst(8)))
+        optionList(leftColumnOptions)
+        optionList(rightColumnOptions)
       }
 
       Divider()
@@ -1151,7 +1143,7 @@ struct CustomOptimizationView: View {
           Text("只保留主要輪廓").tag("skills")
         }
         .pickerStyle(.segmented)
-        Text("精簡技能粒子時，會保留主要技能形狀、範圍提示，以及怪物共用的技能特效。")
+        Text("技能粒子不包含地面效果。地面效果請勾選「減少地面效果」。精簡時會保留主要形狀、範圍提示，以及怪物專用特效。")
           .font(.system(size: 12))
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)

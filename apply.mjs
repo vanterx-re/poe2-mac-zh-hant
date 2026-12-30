@@ -7,7 +7,7 @@ import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { decompressUnsafe } from './lib/ooz-wasm/index.js';
 import { putTraditionalChineseInSegment } from './lib/csd.mjs';
-import { effectCategories, effectCategory, effectsVersion, reducePet } from './lib/effects.mjs';
+import { effectCategories, effectCategory, effectsVersion, isFloorEffect, reducePet, simplifySharedFireFloor } from './lib/effects.mjs';
 import { addChineseFonts, chineseFont, japaneseFontVersion, japaneseUISettings } from './lib/fonts.mjs';
 import { additionalOptionsFor } from './lib/additional-effects.mjs';
 import { collectCustomEffects, customEffectOptions, customEffectsVersion, isPlayerSkill,
@@ -1037,6 +1037,9 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
     if (includeEffects) {
       const candidates = effectPaths(index);
       const shared = monsterSharedEffects(index, candidates);
+      for (const path of [...shared]) {
+        if (simplifySharedFireFloor(path)) shared.delete(path);
+      }
       effects.sharedWithMonsters = [...shared].sort();
       const locations = locateAssets(index, candidates.filter(path => !shared.has(path)), false);
       const effectGroups = new Map();
@@ -1120,8 +1123,9 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
       const context = collectCustomEffects(allPaths, selected,
         (paths, visit) => { if (paths.length) visitPartialAssets(index, paths, visit); });
       const protectedCandidates = [...context.assets.keys()].filter(path => path.endsWith('.pet') &&
-        ((selected.has('skills') && isPlayerSkill(path)) ||
-         (selected.has('basic') && effectCategory(path)) ||
+        ((selected.has('skills') && isPlayerSkill(path) && !isFloorEffect(path)) ||
+         (selected.has('basic') && effectCategory(path) && !isFloorEffect(path)) ||
+         (selected.has('floors') && isFloorEffect(path)) ||
          (selected.has('environment') && context.weatherParticles.has(path))));
       // Include statically selected environmental particles as well.
       if (selected.has('environment')) {
@@ -1140,6 +1144,11 @@ function planArchive(path, prepareChanges, rejectLegacyPatch = false, includeEff
       context.shared = protectedCandidates.length
         ? monsterSharedEffects(index, [...new Set(protectedCandidates)])
         : new Set();
+      if (selected.has('floors')) {
+        for (const path of [...context.shared]) {
+          if (simplifySharedFireFloor(path)) context.shared.delete(path);
+        }
+      }
 
       const modified = new Map();
       for (const [path, asset] of context.assets) {
