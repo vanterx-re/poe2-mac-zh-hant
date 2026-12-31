@@ -33,6 +33,17 @@ struct ItemProperties {
   var raisedQuality = false
 }
 
+struct WaystoneProperties: Equatable {
+  var tier: Int?
+  var bonus: Int?
+  var itemRarity: Int?
+  var packSize: Int?
+  var monsterRarity: Int?
+  var effectiveness: Int?
+  var revives: Int?
+  var areaLevel: Int?
+}
+
 struct ParsedItem {
   var rarity: Rarity = .other
   var itemClass: String?
@@ -41,6 +52,9 @@ struct ParsedItem {
   var base: ItemName?
   var stats: [StatLine] = []
   var properties = ItemProperties()
+  var waystone = WaystoneProperties()
+  /// Waystone enchantments (such as Delirium), kept separate from explicit monster modifiers.
+  var enchants: [StatLine] = []
   /// Only filled for identified uniques. `stats` stays empty for them.
   var uniqueStats: [StatLine] = []
   /// Modifiers from socketed runes, kept apart from `stats` so they never feed the totals.
@@ -51,6 +65,10 @@ struct ParsedItem {
   var unidentifiedTier: Int?
   /// True for text copied from the game, which starts with the item class and rarity.
   var fromGame = false
+
+  var isWaystone: Bool {
+    itemClass == "Waystones" || base?.en.hasPrefix("Waystone (Tier ") == true
+  }
 }
 
 private func normalizeName(_ text: String) -> String {
@@ -359,6 +377,78 @@ final class ItemDictionary {
     return result
   }
 
+  private static func waystoneProperties(_ lines: [String], base: ItemName?) -> WaystoneProperties {
+    var result = WaystoneProperties()
+    if let en = base?.en,
+       let range = en.range(of: "\\(Tier\\s*(\\d+)\\)", options: .regularExpression),
+       let digits = en[range].range(of: "\\d+", options: .regularExpression) {
+      result.tier = Int(en[digits])
+    }
+    for raw in lines {
+      let line = replace("\\[(?:[^\\]|]*\\|)?([^\\]]*)\\]", in: raw, with: "$1")
+      guard let colon = line.firstIndex(where: { $0 == ":" || $0 == "：" }) else { continue }
+      let label = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+      let numbers = statParts(String(line[line.index(after: colon)...])).numbers
+      guard let first = numbers.first else { continue }
+      let value = Int(first.rounded())
+      switch label {
+      case "換界石階級", "換界石階層", "waystone tier", "ウェイストーンティア":
+        if result.tier == nil { result.tier = value }
+      case "換界石掉落機率", "waystone drop chance", "ウェイストーンドロップ確率":
+        result.bonus = value
+      case "物品稀有度", "item rarity", "アイテムレアリティ":
+        result.itemRarity = value
+      case "怪群大小", "怪物群大小", "pack size", "monster pack size", "モンスターパックサイズ":
+        result.packSize = value
+      case "怪物稀有度", "monster rarity", "モンスターレアリティ":
+        result.monsterRarity = value
+      case "怪物效能", "怪物效用", "monster effectiveness", "モンスター効果":
+        result.effectiveness = value
+      case "可用的復活數", "可用復活次數", "復活次數", "revives available", "復活可能回数":
+        result.revives = value
+      case "怪物等級", "monster level", "區域等級", "區域層級", "area level", "モンスターレベル", "エリアレベル":
+        result.areaLevel = value
+      default: break
+      }
+    }
+    return result
+  }
+
+  private func matchWaystoneEnchant(_ line: String, itemClass: String?) -> StatLine? {
+    if let stat = matchStat(line, implicit: false, itemClass: itemClass, only: "enchant.") {
+      return stat
+    }
+    let parts = Self.statParts(line)
+    if parts.key == "playersinareaare#%delirious", let value = parts.numbers.first {
+      return StatLine(text: line, ids: ["enchant.stat_1715784068"], value: value)
+    }
+    return nil
+  }
+
+  private func waystoneEnchants(_ sections: [[String]], itemClass: String?) -> [StatLine] {
+    var result: [StatLine] = []
+    let add = { (stat: StatLine) in
+      if let same = result.firstIndex(where: { $0.ids == stat.ids }) {
+        if let old = result[same].value, let new = stat.value { result[same].value = old + new; result[same].merged = true }
+      } else {
+        result.append(stat)
+      }
+    }
+    for section in sections {
+      var inEnchant = false
+      for line in section {
+        if line.hasPrefix("{") {
+          let header = line.components(separatedBy: "\"")[0].components(separatedBy: "—")[0].lowercased()
+          inEnchant = header.contains("附魔") || header.contains("enchant") || header.contains("エンチャント")
+          continue
+        }
+        guard inEnchant || line.hasSuffix("(enchant)") else { continue }
+        if let stat = matchWaystoneEnchant(line, itemClass: itemClass) { add(stat) }
+      }
+    }
+    return result
+  }
+
   func parse(_ raw: String) -> ParsedItem? {
     let text = raw.replacingOccurrences(of: "\r", with: "")
     var sections = text.components(separatedBy: "\n").split { $0.hasPrefix("-----") }
@@ -434,6 +524,13 @@ final class ItemDictionary {
     if let line = body.first(where: { $0.range(of: "^(未鑑定|Unidentified|未鑑定品)(\\s*[(（].*)?$", options: .regularExpression) != nil }) {
       item.unidentified = true
       item.unidentifiedTier = line.range(of: "\\d+", options: .regularExpression).flatMap { Int(line[$0]) }
+    }
+    if item.isWaystone, !item.unidentified {
+      let levelIndex = sections.firstIndex { $0[0].range(of: "^(物品等級|Item Level|アイテムレベル)\\s*[:：]", options: .regularExpression) != nil }
+      let top = Array(sections[1..<(levelIndex ?? sections.count)].joined())
+      item.waystone = Self.waystoneProperties(top, base: item.base)
+      let modSections = Array(sections[((levelIndex ?? 0) + 1)...])
+      item.enchants = waystoneEnchants(modSections, itemClass: item.itemClass)
     }
     if item.unique != nil, item.rarity == .unique, !item.unidentified {
       let levelIndex = sections.firstIndex { $0[0].range(of: "^(物品等級|Item Level|アイテムレベル)\\s*[:：]", options: .regularExpression) != nil }
@@ -800,6 +897,12 @@ enum TradeQuery {
     var pinned = false
     /// Either an equipment total such as "dps" or a modifier.
     var property: String?
+    /// A numeric filter from the trade site's map_filters group (e.g. "map_tier", "map_bonus").
+    var mapFilter: String?
+    /// A numeric filter from the trade site's misc_filters group (e.g. "area_level").
+    var miscNumber: String?
+    /// When true, numeric filter uses both min and max equal to `bound` (e.g. exact Waystone tier).
+    var exact = false
     var stat: StatLine?
     var bound: Double?
     var lowerIsBetter: Bool?
@@ -809,7 +912,7 @@ enum TradeQuery {
     var input: String?
     var isMaximum: Bool { lowerIsBetter ?? ((stat?.value ?? 0) < 0) }
 
-    var isEditable: Bool { property != nil || stat?.value != nil }
+    var isEditable: Bool { property != nil || mapFilter != nil || miscNumber != nil || stat?.value != nil }
     /// Limits are shown with the same sign as the modifier's text.
     private var flipped: Bool { stat?.negated == true }
     var shownAsMaximum: Bool { isMaximum != flipped }
@@ -950,10 +1053,18 @@ enum TradeQuery {
 
   /// The item's kind and rarity, without any conditions.
   private static func kind(_ item: ParsedItem) -> [String: Any]? {
-    var typeFilters: [String: Any] = ["rarity": ["option": item.rarity == .magic ? "magic" : "rare"]]
+    var typeFilters: [String: Any] = [:]
+    switch item.rarity {
+    case .magic: typeFilters["rarity"] = ["option": "magic"]
+    case .rare: typeFilters["rarity"] = ["option": "rare"]
+    case .other where item.isWaystone && item.fromGame: typeFilters["rarity"] = ["option": "normal"]
+    default: typeFilters["rarity"] = ["option": "rare"]
+    }
     var query: [String: Any] = ["status": status]
     if let category = item.itemClass.flatMap({ categories[$0] }) {
       typeFilters["category"] = ["option": category]
+    } else if item.isWaystone {
+      typeFilters["category"] = ["option": "map.waystone"]
     } else if let base = item.base {
       query["type"] = base.en
     } else {
@@ -980,12 +1091,29 @@ enum TradeQuery {
     if groups.isEmpty { groups = [["type": "and", "filters": [Any]()]] }
     query["stats"] = groups
     var equipment: [String: Any] = [:]
+    var mapFilters: [String: Any] = [:]
+    var misc: [String: Any] = [:]
     for condition in chosen {
-      if let key = condition.property, let bound = condition.bound { equipment[key] = ["min": bound] }
+      if let key = condition.property, let bound = condition.bound {
+        equipment[key] = condition.exact ? ["min": bound, "max": bound] : ["min": bound]
+      }
+      if let key = condition.mapFilter, let bound = condition.bound {
+        mapFilters[key] = condition.exact ? ["min": bound, "max": bound] : ["min": bound]
+      }
+      if let key = condition.miscNumber, let bound = condition.bound {
+        misc[key] = condition.exact ? ["min": bound, "max": bound] : ["min": bound]
+      }
+      if let option = condition.misc {
+        misc[option.key] = ["option": option.value ? "true" : "false"]
+      }
     }
     if !equipment.isEmpty { filters["equipment_filters"] = ["filters": equipment] }
+    if !mapFilters.isEmpty { filters["map_filters"] = ["filters": mapFilters] }
+    if !misc.isEmpty { filters["misc_filters"] = ["filters": misc] }
     query["filters"] = filters
-    return Similar(query: query, summary: "自選 \(chosen.count) 項條件" + (missing > 0 ? "中至少 \(chosen.count - missing) 項" : "全部符合") + (chosen.contains { $0.input != nil } ? "" : "，數值達 \(Int(ratios[looseness] * 100))%"),
+    let hasScaled = chosen.contains { !$0.exact && $0.misc == nil && $0.bound != nil }
+    let ratioNote = !hasScaled || chosen.contains { $0.input != nil } ? "" : "，數值達 \(Int(ratios[looseness] * 100))%"
+    return Similar(query: query, summary: "自選 \(chosen.count) 項條件" + (missing > 0 ? "中至少 \(chosen.count - missing) 項" : "全部符合") + ratioNote,
                    conditions: conditions, slack: missing, looseness: looseness)
   }
 
@@ -1011,9 +1139,80 @@ enum TradeQuery {
 
   static let loosest = 2
 
+  private static func similarWaystone(_ item: ParsedItem, looseness: Int) -> Similar? {
+    guard var query = kind(item), var filters = query["filters"] as? [String: Any] else { return nil }
+    let ws = item.waystone
+    let ratio = ratios[looseness]
+    var mapFilters: [String: Any] = [:]
+    var conditions: [Condition] = []
+
+    if let tier = ws.tier {
+      let bound = Double(tier)
+      mapFilters["map_tier"] = ["min": bound, "max": bound]
+      conditions.append(Condition(id: "map_tier", label: "換界石階級 \(tier)", selected: true, pinned: true,
+                                  mapFilter: "map_tier", exact: true, bound: bound))
+    }
+
+    let coreEntries: [(key: String, label: String, value: Int?, primary: Bool)] = [
+      ("map_bonus", "換界石掉落機率", ws.bonus, true),
+      ("map_iir", "物品稀有度", ws.itemRarity, true),
+      ("map_packsize", "怪群大小", ws.packSize, false),
+      ("map_rare_monsters", "怪物稀有度", ws.monsterRarity, false),
+      ("map_magic_monsters", "怪物效能", ws.effectiveness, false),
+    ]
+    let hasPrimary = (ws.bonus ?? 0) > 0 || (ws.itemRarity ?? 0) > 0
+    var selectedCore = 0
+    for entry in coreEntries {
+      guard let value = entry.value, value > 0 else { continue }
+      let bound = max(1, (Double(value) * ratio).rounded(.down))
+      let on = looseness < Self.loosest || !hasPrimary || entry.primary
+      conditions.append(Condition(id: entry.key, label: "\(entry.label) +\(value)%", selected: on,
+                                  mapFilter: entry.key, bound: bound))
+      if on {
+        mapFilters[entry.key] = ["min": bound]
+        selectedCore += 1
+      }
+    }
+
+    guard !mapFilters.isEmpty else { return nil }
+
+    if let revives = ws.revives, revives > 0 {
+      conditions.append(Condition(id: "map_revives", label: "可用的復活數 \(revives)", selected: false,
+                                  mapFilter: "map_revives", bound: Double(revives)))
+    }
+    if let areaLevel = ws.areaLevel {
+      conditions.append(Condition(id: "area_level", label: "怪物等級 \(areaLevel)", selected: false,
+                                  miscNumber: "area_level", bound: Double(areaLevel)))
+    }
+    conditions.append(Condition(id: "corrupted", label: item.corrupted ? "已汙染" : "未汙染", selected: false,
+                                misc: ("corrupted", item.corrupted)))
+
+    for enchant in item.enchants {
+      let text = label(enchant, sources: []).replacingOccurrences(of: "\n", with: " ")
+      let shown = replace("\\s*\\(enchant\\)$", in: text, with: "") + "（附魔）"
+      conditions.append(Condition(id: enchant.ids[0], label: shown, selected: false,
+                                  stat: enchant, bound: bound(enchant, looseness: looseness)))
+    }
+    for stat in item.stats {
+      conditions.append(Condition(id: stat.ids[0], label: label(stat, sources: []), selected: false,
+                                  stat: stat, bound: bound(stat, looseness: looseness)))
+    }
+
+    query["stats"] = [["type": "and", "filters": [Any]()]]
+    filters["map_filters"] = ["filters": mapFilters]
+    query["filters"] = filters
+
+    var notes: [String] = []
+    if let tier = ws.tier { notes.append("階級 \(tier)") }
+    if selectedCore > 0 { notes.append("\(selectedCore) 項換界石屬性，數值達 \(Int(ratio * 100))%") }
+    let summary = (looseness > 0 && selectedCore > 0 ? "已放寬：" : "") + notes.joined(separator: "，")
+    return Similar(query: query, summary: summary, conditions: conditions, slack: 0, looseness: looseness)
+  }
+
   /// Finds items of the same kind. `looseness` 0 is the closest match; higher levels widen the search.
   /// With `allowSlack` off, every selected condition must match; `slack` still says what could be allowed.
   static func similar(_ item: ParsedItem, looseness: Int = 0, allowSlack: Bool = true) -> Similar? {
+    if item.isWaystone { return similarWaystone(item, looseness: looseness) }
     guard !item.stats.isEmpty else { return nil }
     let category = item.itemClass.flatMap { categories[$0] }
     let gear = category.map { $0.hasPrefix("weapon.") || $0.hasPrefix("armour.") || $0.hasPrefix("accessory.") } ?? false

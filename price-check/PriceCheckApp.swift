@@ -106,7 +106,9 @@ final class PriceModel: ObservableObject {
       let result = try await client.trade(search.query)
       guard current == generation else { return }
       price = nil; equivalent = nil; priceNote = nil; change = nil
-      listTitle = searched.item.unique == nil ? "類似裝備最低價" : "符合條件的最低價"
+      listTitle = searched.item.unique == nil
+        ? (searched.item.isWaystone ? "類似換界石最低價" : "類似裝備最低價")
+        : "符合條件的最低價"
       listNote = search.summary
       present(result, rates: rates, reference: nil, isSimilar: true)
       PriceLog.write("custom search, \(search.summary), price \(price ?? "-"), listings " + rows.map(\.left).joined(separator: " / "))
@@ -174,13 +176,16 @@ final class PriceModel: ObservableObject {
     } else if item.unidentified, item.rarity == .rare || item.rarity == .magic, let search = TradeQuery.unidentified(item) {
       query = search
       listTitle = "未鑑定同款最低價" + (item.unidentifiedTier.map { "（階級 \($0) 以上）" } ?? "")
-    } else if item.rarity == .rare || (item.rarity == .magic && !item.stats.isEmpty) {
+    } else if item.rarity == .rare || (item.rarity == .magic && (!item.stats.isEmpty || item.isWaystone)) || (item.isWaystone && item.fromGame) {
       if let similar = TradeQuery.similar(item, allowSlack: allowSlack) {
         query = similar.query
         isSimilar = true
         automatic = similar
-        listTitle = "類似裝備最低價"
+        listTitle = item.isWaystone ? "類似換界石最低價" : "類似裝備最低價"
         listNote = similar.summary
+      } else if item.isWaystone, let base = item.base {
+        query = TradeQuery.named(nil, base: base.en)
+        listTitle = "同名物品最低價"
       } else {
         status = "讀不到可搜尋的詞綴。稀有裝備的價格由詞綴決定，無法只用名稱查價。"
       }
@@ -563,7 +568,7 @@ struct PriceView: View {
           .focusable(false)
           .accessibilityAddTraits(condition.selected ? .isSelected : [])
           if condition.isEditable {
-            Text(condition.shownAsMaximum ? "≤" : "≥").font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(condition.exact ? "=" : (condition.shownAsMaximum ? "≤" : "≥")).font(.system(size: 11)).foregroundStyle(.secondary)
             BoundField(text: condition.shownBound, label: condition.label, dimmed: !condition.selected,
                        onChange: { model.edit(condition.id, $0) }, onSubmit: submit)
               .frame(width: 48, height: 15)

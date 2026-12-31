@@ -532,6 +532,207 @@ check("visible C release ends the hold", !hold.update(KeySample(control: true, c
 _ = hold.isRepeat("a", keys: hidden, now: t0 + 7)
 check("releasing Control ends the hold", !hold.update(KeySample(control: false, c: false, releases: 4), now: t0 + 9) && !hold.isActive)
 
+// MARK: Waystones
+
+let zhWaystone = dictionary.parse("""
+物品種類: 換界石
+稀有度: 稀有
+忘卻羅盤
+換界石（階級 15）
+--------
+怪物等級: 79
+可用的復活數: 0 (augmented)
+物品稀有度: +37% (augmented)
+怪群大小: +16% (augmented)
+怪物稀有度: +25% (augmented)
+怪物效能: +26% (augmented)
+換界石掉落機率: +120% (augmented)
+--------
+物品等級: 82
+--------
+{ 前綴 "穿孔的"(階層：1) }
+怪物有18(15-20)%機率在擊中時引起流血
+{ 前綴 "短暫的"(階層：1) }
+怪物增加14(10-15)%攻擊、施放、移動速度
+{ 前綴 "痛苦的"(階層：1) }
+增加17(15-19)%怪物傷害
+{ 前綴 "凍傷的"(階層：1) }
+怪物造成等同於傷害17(15-19)%的額外冰冷傷害
+{ 後綴 "禦魔之"(階層：1) }
+怪物身上的詛咒具有43(50-40)%更少效果
+{ 後綴 "乾旱之"(階層：1) }
+減少32(35-30)%玩家獲得的藥劑充能
+{ 後綴 "緩衝之"(階層：1) }
+怪物獲得等同於17(12-25)%最大生命的額外最大能量護盾
+{ 後綴 "堅定不移之"(階層：1) }
+增加74(70-79)%怪物異常狀態門檻
+增加61(60-69)%怪物的暈眩門檻
+--------
+可用於地圖裝置以進入地圖。每個換界石只能被使用一次。
+--------
+已汙染
+""")
+check("zh waystone parsed", zhWaystone?.isWaystone == true && zhWaystone?.corrupted == true && zhWaystone?.stats.count == 9
+  && zhWaystone?.waystone == WaystoneProperties(tier: 15, bonus: 120, itemRarity: 37, packSize: 16, monsterRarity: 25, effectiveness: 26, revives: 0, areaLevel: 79))
+
+let wsAuto0 = zhWaystone.flatMap { TradeQuery.similar($0, looseness: 0) }
+let wsAuto0Json = json(wsAuto0)
+check("zh waystone default query uses map_filters and exact tier", wsAuto0Json.contains("\"category\":{\"option\":\"map.waystone\"}")
+  && wsAuto0Json.contains("\"rarity\":{\"option\":\"rare\"}")
+  && wsAuto0Json.contains("\"map_tier\":{\"max\":15,\"min\":15}")
+  && wsAuto0Json.contains("\"map_bonus\":{\"min\":108}")
+  && wsAuto0Json.contains("\"map_iir\":{\"min\":33}")
+  && wsAuto0Json.contains("\"map_packsize\":{\"min\":14}")
+  && wsAuto0Json.contains("\"map_rare_monsters\":{\"min\":22}")
+  && wsAuto0Json.contains("\"map_magic_monsters\":{\"min\":23}")
+  && !wsAuto0Json.contains("explicit.") && !wsAuto0Json.contains("misc_filters"))
+let wsConds = wsAuto0?.conditions ?? []
+check("zh waystone conditions order, selection, unique ids and no zero revives",
+  wsAuto0?.slack == 0
+  && Set(wsConds.map(\.id)).count == wsConds.count
+  && wsConds.filter(\.selected).map(\.id) == ["map_tier", "map_bonus", "map_iir", "map_packsize", "map_rare_monsters", "map_magic_monsters"]
+  && !wsConds.contains { $0.id == "map_revives" }
+  && wsConds.contains { $0.id == "area_level" && !$0.selected }
+  && wsConds.contains { $0.id == "corrupted" && !$0.selected }
+  && wsConds.filter { $0.id.hasPrefix("explicit.") }.count == 9
+  && wsConds.filter { $0.id.hasPrefix("explicit.") }.allSatisfy { !$0.selected }
+  && (wsConds.firstIndex { $0.id == "corrupted" } ?? 99) < (wsConds.firstIndex { $0.id.hasPrefix("explicit.") } ?? 0))
+check("zh waystone unchanged custom search matches automatic",
+  wsAuto0.flatMap { auto in TradeQuery.custom(zhWaystone!, conditions: auto.conditions, looseness: auto.looseness, slack: auto.slack).map { json($0) == wsAuto0Json } } == true)
+
+let wsAuto1 = zhWaystone.flatMap { TradeQuery.similar($0, looseness: 1) }
+let wsAuto2 = zhWaystone.flatMap { TradeQuery.similar($0, looseness: 2) }
+check("waystone looseness 1 keeps all core filters at 85%",
+  json(wsAuto1).contains("\"map_tier\":{\"max\":15,\"min\":15}")
+  && json(wsAuto1).contains("\"map_bonus\":{\"min\":102}")
+  && json(wsAuto1).contains("\"map_packsize\":{\"min\":13}")
+  && wsAuto1?.conditions.filter(\.selected).count == 6)
+check("waystone looseness 2 keeps tier plus bonus and iir at 80%",
+  json(wsAuto2).contains("\"map_tier\":{\"max\":15,\"min\":15}")
+  && json(wsAuto2).contains("\"map_bonus\":{\"min\":96}")
+  && json(wsAuto2).contains("\"map_iir\":{\"min\":29}")
+  && !json(wsAuto2).contains("map_packsize")
+  && wsAuto2?.conditions.filter(\.selected).map(\.id) == ["map_tier", "map_bonus", "map_iir"]
+  && wsAuto2?.conditions.contains { $0.id == "map_packsize" && !$0.selected } == true)
+
+let enWaystone = dictionary.parse("""
+Item Class: Waystones
+Rarity: Rare
+Evil Resolve
+Waystone (Tier 15)
+--------
+Monster Level: 79
+Revives Available: 2 (augmented)
+Item Rarity: +30% (augmented)
+Pack Size: +15% (augmented)
+Monster Rarity: +23% (augmented)
+Monster Effectiveness: +28% (augmented)
+Waystone Drop Chance: +100% (augmented)
+--------
+Item Level: 82
+--------
+Players in Area are 24% Delirious (enchant)
+--------
+24% more Monster Life
+Monsters deal 18% of Damage as Extra Lightning
+--------
+Corrupted
+""")
+check("en waystone parsed with empty stats and delirium enchant",
+  enWaystone?.isWaystone == true && enWaystone?.stats.isEmpty == true
+  && enWaystone?.waystone == WaystoneProperties(tier: 15, bonus: 100, itemRarity: 30, packSize: 15, monsterRarity: 23, effectiveness: 28, revives: 2, areaLevel: 79)
+  && enWaystone?.enchants.first?.ids == ["enchant.stat_1715784068"]
+  && enWaystone?.enchants.first?.value == 24)
+let enWsAuto = enWaystone.flatMap { TradeQuery.similar($0) }
+check("en waystone searches without explicit stats and offers revives and enchant unchecked",
+  json(enWsAuto).contains("\"map_tier\":{\"max\":15,\"min\":15}")
+  && json(enWsAuto).contains("\"map_bonus\":{\"min\":90}")
+  && enWsAuto?.conditions.contains { $0.id == "map_revives" && !$0.selected } == true
+  && enWsAuto?.conditions.contains { $0.id == "enchant.stat_1715784068" && !$0.selected && $0.label.contains("（附魔）") } == true)
+
+let customEnConds = (enWsAuto?.conditions ?? []).map { cond -> TradeQuery.Condition in
+  var c = cond
+  if c.id == "map_tier" { c.edit("16") }
+  if c.id == "map_bonus" { c.edit("110") }
+  if c.id == "map_revives" || c.id == "area_level" || c.id == "corrupted" || c.id == "enchant.stat_1715784068" { c.selected = true }
+  return c
+}
+let customEnJson = json(enWaystone.flatMap { TradeQuery.custom($0, conditions: customEnConds, looseness: 0) })
+check("waystone custom search includes map_filters, misc_filters, and enchant",
+  customEnJson.contains("\"map_tier\":{\"max\":16,\"min\":16}")
+  && customEnJson.contains("\"map_bonus\":{\"min\":110}")
+  && customEnJson.contains("\"map_revives\":{\"min\":2}")
+  && customEnJson.contains("\"area_level\":{\"min\":79}")
+  && customEnJson.contains("\"corrupted\":{\"option\":\"true\"}")
+  && customEnJson.contains("\"id\":\"enchant.stat_1715784068\""))
+
+let customZhWithMod = (wsAuto0?.conditions ?? []).map { cond -> TradeQuery.Condition in
+  var c = cond
+  if c.id == "explicit.stat_2481048894" || c.id.hasPrefix("explicit.") && c.label.contains("流血") { c.selected = true }
+  return c
+}
+let customZhJson = json(zhWaystone.flatMap { TradeQuery.custom($0, conditions: customZhWithMod, looseness: 0) })
+check("waystone custom search can opt into explicit monster mod",
+  customZhJson.contains("\"map_tier\":{\"max\":15,\"min\":15}") && customZhJson.contains("explicit."))
+
+let zhDelirious = dictionary.parse("""
+物品種類: 換界石
+稀有度: 稀有
+迷霧羅盤
+換界石（階級 15）
+--------
+怪物等級: 79
+換界石掉落機率: +80% (augmented)
+--------
+物品等級: 81
+--------
+{ 附魔 }
+區域中玩家的譫妄為30%
+--------
+{ 前綴 "痛苦的"(階層：1) }
+增加17(15-19)%怪物傷害
+""")
+check("zh waystone advanced enchant header separated from explicit stats",
+  zhDelirious?.enchants.map(\.ids) == [["enchant.stat_1715784068"]]
+  && zhDelirious?.enchants.first?.value == 30
+  && zhDelirious?.stats.count == 1)
+
+let magicPackOnly = dictionary.parse("""
+Item Class: Waystones
+Rarity: Magic
+Teeming Waystone (Tier 14)
+--------
+Monster Level: 78
+Monster Pack Size: +12% (augmented)
+""")
+check("magic waystone without bonus/iir keeps packsize at loosest",
+  json(magicPackOnly.flatMap { TradeQuery.similar($0, looseness: TradeQuery.loosest) }).contains("\"rarity\":{\"option\":\"magic\"}")
+  && json(magicPackOnly.flatMap { TradeQuery.similar($0, looseness: TradeQuery.loosest) }).contains("\"map_packsize\":{\"min\":9}"))
+
+let normalWs = dictionary.parse("""
+物品種類: 換界石
+稀有度: 普通
+換界石（階級 15）
+--------
+怪物等級: 79
+可用的復活數: 6
+""")
+check("normal waystone uses normal rarity and exact tier",
+  json(normalWs.flatMap { TradeQuery.similar($0) }).contains("\"rarity\":{\"option\":\"normal\"}")
+  && json(normalWs.flatMap { TradeQuery.similar($0) }).contains("\"map_tier\":{\"max\":15,\"min\":15}"))
+
+let tierFallbackWs = dictionary.parse("""
+Item Class: Waystones
+Rarity: Rare
+Future Map
+Unknown Waystone
+--------
+Waystone Tier: 17
+Waystone Drop Chance: +50%
+""")
+check("waystone tier falls back to property line",
+  tierFallbackWs?.waystone.tier == 17 && json(tierFallbackWs.flatMap { TradeQuery.similar($0) }).contains("\"map_tier\":{\"max\":17,\"min\":17}"))
+
 // MARK: Currency
 
 let rates = Rates(divine: ["exalted": 1 / 372.8, "chaos": 1 / 16.4])
