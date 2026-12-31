@@ -164,6 +164,7 @@ final class ItemDictionary {
   private static func statParts(_ line: String) -> (key: String, numbers: [Double]) {
     var text = replace("\\[(?:[^\\]|]*\\|)?([^\\]]*)\\]", in: line, with: "$1")
     text = replace("\\s*[—–-]\\s*(無法變動的值|Unscalable Value)$", in: text, with: "")
+    text = replace("\\s*[(（](?:\\.{3}|…)[)）]", in: text, with: "")
     text = replace("\\(-?[\\d.]+\\s*[-–—]\\s*-?[\\d.]+\\)", in: text, with: "")
     text = replace("\\s*[(（](?:部分|implicit|rune|enchant|crafted|fractured|desecrated|augmented|固定|固性|附魔|符文|增幅|工藝|已工藝|破裂|已破裂|褻瀆)[)）]", in: text, with: "")
     var numbers: [Double] = []
@@ -281,7 +282,8 @@ final class ItemDictionary {
         index += length
         guard var stat = found else { continue }
         let unscalable = stat.text.range(of: "無法變動的值|Unscalable Value", options: .regularExpression) != nil
-        if keepFixed {
+        let option = stat.ids.allSatisfy { $0.contains("|") }
+        if keepFixed || option {
           if unscalable || (advanced && !Self.varies(stat.text)) { stat.value = nil }
           add(stat)
         } else if stat.value != nil, !unscalable, !advanced || Self.varies(stat.text) {
@@ -1131,6 +1133,7 @@ enum TradeQuery {
       return "\(name) \(value.formatted(.number.precision(.fractionLength(0...1))))"
     }
     var text = replace("\\[(?:[^\\]|]*\\|)?([^\\]]*)\\]", in: stat.text, with: "$1")
+    text = replace("\\s*[(（](?:\\.{3}|…)[)）]", in: text, with: "")
     text = replace("\\(-?[\\d.]+\\s*[-–—]\\s*-?[\\d.]+\\)", in: text, with: "")
     text = replace("\\s*\\((implicit|crafted|fractured|desecrated)\\)$|\\s*[—–-]\\s*(無法變動的值|Unscalable Value)$", in: text, with: "")
     if stat.merged, let value = stat.value { text += "（合計 \(abs(value).formatted(.number.precision(.fractionLength(0...1))))）" }
@@ -1428,6 +1431,11 @@ enum StatRules {
     if let spirit = ids.first(where: { bare($0) == "3981240776" }) { return [spirit] }
     guard let itemClass, let category = TradeQuery.categories[itemClass] else { return ids }
     if let own = ids.first(where: { byClass[bare($0)] == itemClass }) { return [own] }
+    if let jewelKeystone = ids.first(where: { bare($0).hasPrefix("3831171903|") }) {
+      let plain = ids.filter { !$0.contains("|") }
+      if itemClass == "Jewels" { return [jewelKeystone] }
+      if !plain.isEmpty { return plain }
+    }
     for (scope, inside, outside) in pairs {
       guard let a = ids.first(where: { bare($0) == inside }), let b = ids.first(where: { bare($0) == outside }) else { continue }
       switch scope {

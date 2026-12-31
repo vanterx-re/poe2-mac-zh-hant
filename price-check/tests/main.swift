@@ -430,6 +430,97 @@ check("multi-line, enchant, sockets and corrupted", extra.choices.map(\.id) == [
   && searchAll(extra).contains("\"rune_sockets\":{\"min\":1}") && searchAll(extra).contains("\"corrupted\":{\"option\":\"true\"}"))
 check("no conditions for unidentified or typed uniques", unidentified.map(TradeQuery.uniqueConditions)?.isEmpty == true
   && dictionary.parse("金縷帽").map(TradeQuery.uniqueConditions)?.isEmpty == true)
+let paleAdvanced = uniqueChoices("""
+物品種類: 珠寶
+稀有度: 傳奇
+蒼白君主的號令
+鑽石
+--------
+僅限: 1
+--------
+物品等級: 82
+--------
+{ 傳奇詞綴 }
+賦予低階凋零親和(...) — 無法變動的值
+{ 傳奇詞綴 }
+賦予中階制服親和(...) — 無法變動的值
+--------
+她為了阻止甦醒衰敗所做的努力需要鮮血，
+而各國爭先恐後地響應她的號召。
+每一份貢品都是一縷新絲，助她解開血肉之瑕，
+不過，開拓未知領域，難免會有些失敗……
+--------
+放置到一個天賦樹的珠寶插槽中以產生效果。右鍵點擊以移出插槽。
+""")
+check("pale sovereign advanced option mods",
+  paleAdvanced.choices.map(\.id) == ["explicit.stat_1867001943|18", "explicit.stat_3850797892|13", "corrupted"]
+  && paleAdvanced.choices.prefix(2).map(\.label) == ["賦予低階凋零親和", "賦予中階制服親和"]
+  && paleAdvanced.choices.prefix(2).allSatisfy { !$0.isEditable && $0.bound == nil })
+let paleSearch = searchAll(paleAdvanced)
+check("pale sovereign custom search sends option ids without value",
+  paleSearch.contains("\"name\":\"Pale Sovereign's Demand\"")
+  && paleSearch.contains("{\"id\":\"explicit.stat_1867001943|18\"}")
+  && paleSearch.contains("{\"id\":\"explicit.stat_3850797892|13\"}"))
+let palePlain = uniqueChoices("""
+物品種類: 珠寶
+稀有度: 傳奇
+蒼白君主的號令
+鑽石
+--------
+僅限: 1
+--------
+物品等級: 82
+--------
+賦予低階凋零親和(...)
+賦予中階制服親和(...)
+--------
+放置到一個天賦樹的珠寶插槽中以產生效果。右鍵點擊以移出插槽。
+""")
+check("pale sovereign plain option mods",
+  palePlain.choices.map(\.id) == ["explicit.stat_1867001943|18", "explicit.stat_3850797892|13", "corrupted"]
+  && palePlain.choices.prefix(2).map(\.label) == ["賦予低階凋零親和", "賦予中階制服親和"]
+  && palePlain.choices.prefix(2).allSatisfy { !$0.isEditable && $0.bound == nil })
+let prism = uniqueChoices("""
+物品種類: 珠寶
+稀有度: 傳奇
+信仰棱鏡
+鑽石
+--------
+物品等級: 82
+--------
+{ 傳奇詞綴 }
+全部憤怒狂靈技能+2(1-3)等級
+""")
+check("variable option mod keeps editable bound",
+  prism.choices.first.map { $0.id.hasPrefix("explicit.stat_448592698|") && $0.isEditable && $0.bound == 2 } == true)
+let fleshCrucible = uniqueChoices("""
+物品種類: 珠寶
+稀有度: 傳奇
+血肉坩堝
+鑽石
+--------
+物品等級: 82
+--------
+{ 傳奇詞綴 }
+火之化身(...) — 無法變動的值
+""")
+check("jewel keystone option disambiguated from fixed keystone",
+  fleshCrucible.choices.map(\.id) == ["explicit.stat_3831171903|4", "corrupted"]
+  && fleshCrucible.choices.first.map { $0.label == "火之化身" && !$0.isEditable } == true)
+let fromNothing = uniqueChoices("""
+物品種類: 珠寶
+稀有度: 傳奇
+從無到有
+鑽石
+--------
+物品等級: 82
+--------
+{ 傳奇詞綴 }
+範圍凋零衰解(...)內的天賦可以在沒有連結你的天賦樹下被配置 — 無法變動的值
+""")
+check("mid-line tooltip ellipsis stripped",
+  fromNothing.choices.map(\.id) == ["explicit.stat_2422708892|59451", "corrupted"]
+  && fromNothing.choices.first?.label == "範圍凋零衰解內的天賦可以在沒有連結你的天賦樹下被配置")
 
 // MARK: Runes
 
