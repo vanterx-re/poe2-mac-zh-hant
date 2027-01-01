@@ -824,6 +824,131 @@ Waystone Drop Chance: +50%
 check("waystone tier falls back to property line",
   tierFallbackWs?.waystone.tier == 17 && json(tierFallbackWs.flatMap { TradeQuery.similar($0) }).contains("\"map_tier\":{\"max\":17,\"min\":17}"))
 
+// MARK: Non-unique category search
+
+func queryJSON(_ query: [String: Any]?) -> String {
+  guard let query, let data = try? JSONSerialization.data(withJSONObject: query, options: [.sortedKeys]) else { return "" }
+  return String(decoding: data, as: UTF8.self)
+}
+func planResult(_ item: ParsedItem?, allowSlack: Bool = true) -> (kind: String, json: String, hasNameOrType: Bool) {
+  guard let item else { return ("nil", "", false) }
+  let checkTop = { (q: [String: Any]) in q["name"] != nil || q["type"] != nil }
+  switch TradeQuery.plan(item, uniqueBases: dictionary.uniqueBases, allowSlack: allowSlack) {
+  case .unique(let name, let base):
+    let q = TradeQuery.named(name, base: base)
+    return ("unique", queryJSON(q), checkTop(q))
+  case .unidentifiedUnique(let base): return ("unidentifiedUnique", base, false)
+  case .unidentified(let q, _): return ("unidentified", queryJSON(q), checkTop(q))
+  case .similar(let s, _): return ("similar", queryJSON(s.query), checkTop(s.query))
+  case .category(let q, _): return ("category", queryJSON(q), checkTop(q))
+  case .currencyOrNamed(let base, let gem): return (gem ? "gem" : "currencyOrNamed", base, false)
+  case .unreadableRare: return ("unreadableRare", "", false)
+  case .unknown: return ("unknown", "", false)
+  }
+}
+
+let unidGlovesPlan = planResult(gloves)
+check("unidentified rare gloves searches by slot category, not base name",
+  unidGlovesPlan.kind == "unidentified"
+  && unidGlovesPlan.json.contains("\"category\":{\"option\":\"armour.gloves\"}")
+  && unidGlovesPlan.json.contains("\"rarity\":{\"option\":\"rare\"}")
+  && unidGlovesPlan.json.contains("\"identified\":{\"option\":\"false\"}")
+  && unidGlovesPlan.json.contains("\"unidentified_tier\":{\"min\":2}")
+  && !unidGlovesPlan.hasNameOrType)
+
+let unidUnknownBase = dictionary.parse("物品種類: 鞋子\n稀有度: 稀有\n全新未知長靴\n--------\n未鑑定\n")
+let unidUnknownPlan = planResult(unidUnknownBase)
+check("unidentified rare with unknown base still searches by slot category",
+  unidUnknownPlan.kind == "unidentified"
+  && unidUnknownPlan.json.contains("\"category\":{\"option\":\"armour.boots\"}")
+  && !unidUnknownPlan.hasNameOrType)
+
+let unidWaystone = dictionary.parse("物品種類: 換界石\n稀有度: 稀有\n換界石（階級 15）\n--------\n未鑑定\n")
+let unidWaystonePlan = planResult(unidWaystone)
+check("unidentified waystone searches by map.waystone and exact tier, not base name",
+  unidWaystonePlan.kind == "unidentified"
+  && unidWaystonePlan.json.contains("\"category\":{\"option\":\"map.waystone\"}")
+  && unidWaystonePlan.json.contains("\"map_tier\":{\"max\":15,\"min\":15}")
+  && !unidWaystonePlan.hasNameOrType)
+
+let normalBoots = dictionary.parse("物品種類: 鞋子\n稀有度: 普通\n龍鱗長靴\n--------\n閃避值: 100\n--------\n物品等級: 82\n")
+let normalBootsPlan = planResult(normalBoots)
+check("normal equipment searches by slot category and normal rarity, not base name",
+  normalBoots?.rarity == .normal && normalBootsPlan.kind == "category"
+  && normalBootsPlan.json.contains("\"category\":{\"option\":\"armour.boots\"}")
+  && normalBootsPlan.json.contains("\"rarity\":{\"option\":\"normal\"}")
+  && !normalBootsPlan.hasNameOrType)
+
+let englishNormalHelmet = dictionary.parse("Item Class: Helmets\nRarity: Normal\nFelt Cap\n--------\nItem Level: 75\n")
+let englishNormalPlan = planResult(englishNormalHelmet)
+check("English normal equipment searches by slot category",
+  englishNormalPlan.kind == "category"
+  && englishNormalPlan.json.contains("\"category\":{\"option\":\"armour.helmet\"}")
+  && englishNormalPlan.json.contains("\"rarity\":{\"option\":\"normal\"}")
+  && !englishNormalPlan.hasNameOrType)
+
+let magicNoStatsPlan = planResult(magic)
+check("magic equipment without matched stats searches by slot category and magic rarity, not base name",
+  magicNoStatsPlan.kind == "category"
+  && magicNoStatsPlan.json.contains("\"category\":{\"option\":\"armour.helmet\"}")
+  && magicNoStatsPlan.json.contains("\"rarity\":{\"option\":\"magic\"}")
+  && !magicNoStatsPlan.hasNameOrType)
+
+let magicWithStatsPlan = planResult(magicRune)
+check("magic equipment with stats searches by slot category and stats, not base name",
+  magicWithStatsPlan.kind == "similar"
+  && magicWithStatsPlan.json.contains("\"category\":{\"option\":\"weapon.bow\"}")
+  && magicWithStatsPlan.json.contains("\"rarity\":{\"option\":\"magic\"}")
+  && !magicWithStatsPlan.hasNameOrType)
+
+let rareBootsPlan = planResult(boots)
+check("rare equipment searches by slot category without base name or title",
+  rareBootsPlan.kind == "similar"
+  && rareBootsPlan.json.contains("\"category\":{\"option\":\"armour.boots\"}")
+  && !rareBootsPlan.hasNameOrType)
+
+let rareUnreadable = dictionary.parse("物品種類: 鞋子\n稀有度: 稀有\n昏暗 套靴\n龍鱗長靴\n--------\n物品等級: 82\n")
+check("rare equipment without readable stats does not fall back to base name",
+  planResult(rareUnreadable).kind == "unreadableRare")
+
+let smallRelic = dictionary.parse("物品種類: 小型聖物\n稀有度: 魔法\n測試聖物\n--------\n物品等級: 78\n")
+let smallRelicPlan = planResult(smallRelic)
+check("small relic maps to sanctum.relic category instead of base name",
+  smallRelic?.itemClass == "Small Relics" && smallRelicPlan.kind == "category"
+  && smallRelicPlan.json.contains("\"category\":{\"option\":\"sanctum.relic\"}")
+  && !smallRelicPlan.hasNameOrType)
+
+let jaSmallRelic = dictionary.parse("アイテムクラス: レリック (小)\nレアリティ: マジック\nテスト\n--------\n")
+check("normalized Japanese item class resolves even without extra space",
+  jaSmallRelic?.itemClass == "Small Relics" && TradeQuery.category(for: jaSmallRelic!) == "sanctum.relic")
+
+let altLabelBoots = dictionary.parse("物品類別: 鞋子\n稀有度: 普通\n龍鱗長靴\n--------\n")
+check("alternate item class label 物品類別 resolves to category",
+  altLabelBoots?.itemClass == "Boots" && planResult(altLabelBoots).json.contains("\"category\":{\"option\":\"armour.boots\"}")
+  && !planResult(altLabelBoots).hasNameOrType)
+
+let bareWaystone = dictionary.parse("物品種類: 換界石\n稀有度: 普通\n未知換界石\n--------\n")
+let bareWaystonePlan = planResult(bareWaystone)
+check("waystone without properties falls back to map.waystone category, not base name",
+  bareWaystonePlan.kind == "category"
+  && bareWaystonePlan.json.contains("\"category\":{\"option\":\"map.waystone\"}")
+  && bareWaystonePlan.json.contains("\"rarity\":{\"option\":\"normal\"}")
+  && !bareWaystonePlan.hasNameOrType)
+
+let currencyPlan = planResult(divine)
+check("currency still uses currency/named path", currencyPlan.kind == "currencyOrNamed" && currencyPlan.json == "Divine Orb")
+
+let gemPlan = planResult(gem)
+check("uncut gem still uses currency/named path", gemPlan.kind == "currencyOrNamed" && gemPlan.json == "Uncut Skill Gem (Level 19)")
+
+let skillGem = dictionary.parse("物品種類: 技能寶石\n稀有度: 寶石\n閃電箭矢\n--------\n等級: 19\n")
+let skillGemPlan = planResult(skillGem)
+check("skill gem stays on named gem path", skillGemPlan.kind == "gem")
+
+let uniquePlan = planResult(goldrim)
+check("unique still searches by unique name and base",
+  uniquePlan.kind == "unique" && uniquePlan.json.contains("\"name\":\"Goldrim\"") && uniquePlan.json.contains("\"type\":\"Felt Cap\""))
+
 // MARK: Currency
 
 let rates = Rates(divine: ["exalted": 1 / 372.8, "chaos": 1 / 16.4])

@@ -8,7 +8,7 @@ struct ItemName: Decodable, Hashable {
   var isUnique: Bool { k == "u" }
 }
 
-enum Rarity { case unique, rare, magic, other }
+enum Rarity { case unique, rare, magic, normal, other }
 
 struct StatLine: Hashable {
   let text: String
@@ -92,6 +92,7 @@ final class ItemDictionary {
   let names: [ItemName]
   let uniqueBases: [String: [String]]
   private let classes: [String: String]
+  private var normalizedClasses: [String: String] = [:]
   private var uniques: [String: ItemName] = [:]
   private var bases: [String: ItemName] = [:]
   private var basesByLength: [(key: String, name: ItemName)] = []
@@ -106,6 +107,10 @@ final class ItemDictionary {
     names = file.names
     uniqueBases = file.uniqueBases
     classes = file.classes
+    for (key, value) in file.classes {
+      let normalized = normalizeName(key)
+      if normalizedClasses[normalized] == nil { normalizedClasses[normalized] = value }
+    }
     for name in names {
       for text in [name.en, name.zh, name.ja] where !text.isEmpty {
         let key = normalizeName(text)
@@ -472,16 +477,17 @@ final class ItemDictionary {
       if let colon = line.firstIndex(where: { $0 == ":" || $0 == "：" }) {
         let label = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
         let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-        if ["item class", "物品種類", "物品類別", "アイテムクラス"].contains(label) {
-          item.itemClass = classes[value]
+        if ["item class", "物品種類", "物品類別", "物品类别", "アイテムクラス"].contains(label) {
+          item.itemClass = classes[value] ?? normalizedClasses[normalizeName(value)]
           sawLabel = true
           continue
         }
         if ["rarity", "稀有度", "レアリティ"].contains(label) {
           switch value.lowercased() {
-          case "unique", "傳奇", "ユニーク": item.rarity = .unique
+          case "unique", "傳奇", "传奇", "ユニーク": item.rarity = .unique
           case "rare", "稀有", "レア": item.rarity = .rare
           case "magic", "魔法", "マジック": item.rarity = .magic
+          case "normal", "普通", "ノーマル": item.rarity = .normal
           default: item.rarity = .other
           }
           sawLabel = true
@@ -503,7 +509,7 @@ final class ItemDictionary {
     for line in cleaned.reversed() where item.base == nil {
       item.base = bases[normalizeName(line)]
     }
-    if item.base == nil, let last = cleaned.last, item.rarity == .magic || item.rarity == .other {
+    if item.base == nil, let last = cleaned.last, item.rarity == .magic || item.rarity == .normal || item.rarity == .other {
       // Magic item names include affixes around the base name.
       let key = normalizeName(last)
       item.base = basesByLength.first { $0.key.count >= 2 && key.contains($0.key) }?.name
@@ -527,12 +533,14 @@ final class ItemDictionary {
       item.unidentified = true
       item.unidentifiedTier = line.range(of: "\\d+", options: .regularExpression).flatMap { Int(line[$0]) }
     }
-    if item.isWaystone, !item.unidentified {
+    if item.isWaystone {
       let levelIndex = sections.firstIndex { $0[0].range(of: "^(物品等級|Item Level|アイテムレベル)\\s*[:：]", options: .regularExpression) != nil }
       let top = Array(sections[1..<(levelIndex ?? sections.count)].joined())
       item.waystone = Self.waystoneProperties(top, base: item.base)
-      let modSections = Array(sections[((levelIndex ?? 0) + 1)...])
-      item.enchants = waystoneEnchants(modSections, itemClass: item.itemClass)
+      if !item.unidentified {
+        let modSections = Array(sections[((levelIndex ?? 0) + 1)...])
+        item.enchants = waystoneEnchants(modSections, itemClass: item.itemClass)
+      }
     }
     if item.unique != nil, item.rarity == .unique, !item.unidentified {
       let levelIndex = sections.firstIndex { $0[0].range(of: "^(物品等級|Item Level|アイテムレベル)\\s*[:：]", options: .regularExpression) != nil }
@@ -851,13 +859,25 @@ enum TradeQuery {
     "Two Hand Axes": "weapon.twoaxe", "Two Hand Maces": "weapon.twomace", "Quarterstaves": "weapon.warstaff",
     "Sceptres": "weapon.sceptre", "Spears": "weapon.spear", "Crossbows": "weapon.crossbow",
     "Flails": "weapon.flail", "Talismans": "weapon.talisman", "Traps": "weapon.trap",
+    "Fishing Rods": "weapon.rod",
     "Quivers": "armour.quiver", "Gloves": "armour.gloves", "Boots": "armour.boots",
-    "Body Armours": "armour.chest", "Helmets": "armour.helmet", "Tower Shields": "armour.towershield",
-    "Bucklers": "armour.buckler", "Targes": "armour.targe", "Crest Shields": "armour.crestshield",
-    "Foci": "armour.focus", "Amulets": "accessory.amulet", "Rings": "accessory.ring", "Belts": "accessory.belt",
-    "Jewels": "jewel", "Life Flasks": "flask.life", "Mana Flasks": "flask.mana", "Charms": "flask.charm",
-    "Waystones": "map.waystone", "Tablet": "map.tablet", "Relics": "sanctum.relic",
+    "Body Armours": "armour.chest", "Helmets": "armour.helmet", "Shields": "armour.shield",
+    "Tower Shields": "armour.towershield", "Bucklers": "armour.buckler", "Targes": "armour.targe",
+    "Crest Shields": "armour.crestshield", "Foci": "armour.focus",
+    "Amulets": "accessory.amulet", "Rings": "accessory.ring", "Belts": "accessory.belt",
+    "Jewels": "jewel", "Abyss Jewels": "jewel",
+    "Life Flasks": "flask.life", "Mana Flasks": "flask.mana", "Charms": "flask.charm",
+    "Waystones": "map.waystone", "Tablet": "map.tablet", "Tablets": "map.tablet",
+    "Expedition Logbook": "map.logbook", "Expedition Logbooks": "map.logbook",
+    "Relics": "sanctum.relic", "Small Relics": "sanctum.relic", "Medium Relics": "sanctum.relic",
+    "Large Relics": "sanctum.relic", "Sanctified Relics": "sanctum.relic",
   ]
+
+  static func category(for item: ParsedItem) -> String? {
+    if let itemClass = item.itemClass, let category = categories[itemClass] { return category }
+    if item.isWaystone { return "map.waystone" }
+    return nil
+  }
 
   // "securable" lists instant-buyout items only, so the prices are ones that can really be paid.
   private static let status = ["option": "securable"]
@@ -870,15 +890,65 @@ enum TradeQuery {
   }
 
   static func unidentified(_ item: ParsedItem) -> [String: Any]? {
-    guard let base = item.base else { return nil }
-    var query = named(nil, base: base.en)
+    guard var query = kind(item), var filters = query["filters"] as? [String: Any] else { return nil }
+    query["stats"] = [["type": "and", "filters": [Any]()] as [String: Any]]
     var misc: [String: Any] = ["identified": ["option": "false"]]
     if let tier = item.unidentifiedTier { misc["unidentified_tier"] = ["min": tier] }
-    query["filters"] = [
-      "type_filters": ["filters": ["rarity": ["option": item.rarity == .magic ? "magic" : "rare"]]],
-      "misc_filters": ["filters": misc],
-    ]
+    filters["misc_filters"] = ["filters": misc]
+    if item.isWaystone, let tier = item.waystone.tier {
+      filters["map_filters"] = ["filters": ["map_tier": ["min": Double(tier), "max": Double(tier)]]]
+    }
+    query["filters"] = filters
     return query
+  }
+
+  static func byCategory(_ item: ParsedItem) -> [String: Any]? {
+    guard item.rarity != .unique, category(for: item) != nil, var query = kind(item) else { return nil }
+    query["stats"] = [["type": "and", "filters": [Any]()] as [String: Any]]
+    return query
+  }
+
+  enum Plan {
+    case unique(name: String, base: String?)
+    case unidentifiedUnique(base: String)
+    case unidentified(query: [String: Any], title: String)
+    case similar(Similar, title: String)
+    case category(query: [String: Any], title: String)
+    case currencyOrNamed(base: String, gem: Bool)
+    case unreadableRare
+    case unknown
+  }
+
+  static func plan(_ item: ParsedItem, uniqueBases: [String: [String]], allowSlack: Bool) -> Plan {
+    if let unique = item.unique {
+      let known = uniqueBases[unique.en] ?? []
+      let base = item.base?.en ?? (known.count == 1 ? known[0] : nil)
+      return .unique(name: unique.en, base: base)
+    }
+    if item.rarity == .unique, let base = item.base {
+      return .unidentifiedUnique(base: base.en)
+    }
+    if item.unidentified, item.rarity == .rare || item.rarity == .magic, let search = unidentified(item) {
+      let kindLabel = category(for: item) != nil ? "未鑑定同部位最低價" : "未鑑定同款最低價"
+      return .unidentified(query: search, title: kindLabel + (item.unidentifiedTier.map { "（階級 \($0) 以上）" } ?? ""))
+    }
+    if item.rarity == .rare || (item.rarity == .magic && (!item.stats.isEmpty || item.isWaystone)) || (item.isWaystone && item.fromGame) {
+      if let similar = similar(item, allowSlack: allowSlack) {
+        return .similar(similar, title: item.isWaystone ? "類似換界石最低價" : "類似裝備最低價")
+      }
+      if item.isWaystone, let search = byCategory(item) {
+        return .category(query: search, title: "類似換界石最低價")
+      }
+      return .unreadableRare
+    }
+    if item.fromGame, item.rarity == .normal || item.rarity == .magic, let search = byCategory(item) {
+      return .category(query: search, title: item.rarity == .magic ? "同部位魔法裝備最低價" : "同部位普通裝備最低價")
+    }
+    if let base = item.base {
+      let gem = item.itemClass == "Skill Gems" || item.itemClass == "Support Gems"
+      return .currencyOrNamed(base: base.en, gem: gem)
+    }
+    return .unknown
   }
 
   struct Similar {
@@ -1057,16 +1127,15 @@ enum TradeQuery {
   private static func kind(_ item: ParsedItem) -> [String: Any]? {
     var typeFilters: [String: Any] = [:]
     switch item.rarity {
+    case .normal: typeFilters["rarity"] = ["option": "normal"]
     case .magic: typeFilters["rarity"] = ["option": "magic"]
     case .rare: typeFilters["rarity"] = ["option": "rare"]
     case .other where item.isWaystone && item.fromGame: typeFilters["rarity"] = ["option": "normal"]
     default: typeFilters["rarity"] = ["option": "rare"]
     }
     var query: [String: Any] = ["status": status]
-    if let category = item.itemClass.flatMap({ categories[$0] }) {
+    if let category = category(for: item) {
       typeFilters["category"] = ["option": category]
-    } else if item.isWaystone {
-      typeFilters["category"] = ["option": "map.waystone"]
     } else if let base = item.base {
       query["type"] = base.en
     } else {
@@ -1217,7 +1286,7 @@ enum TradeQuery {
   static func similar(_ item: ParsedItem, looseness: Int = 0, allowSlack: Bool = true) -> Similar? {
     if item.isWaystone { return similarWaystone(item, looseness: looseness) }
     guard !item.stats.isEmpty else { return nil }
-    let category = item.itemClass.flatMap { categories[$0] }
+    let category = Self.category(for: item)
     let gear = category.map { $0.hasPrefix("weapon.") || $0.hasPrefix("armour.") || $0.hasPrefix("accessory.") } ?? false
     let ratio = ratios[looseness]
     guard var query = kind(item), var filters = query["filters"] as? [String: Any] else { return nil }

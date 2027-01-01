@@ -137,7 +137,7 @@ final class PriceModel: ObservableObject {
     let name = item.unique ?? item.base
     title = item.unique?.zh ?? (item.rarity == .rare ? item.title : item.base?.zh ?? item.title)
     subtitle = [item.unique?.en, item.base?.en].compactMap { $0 }.joined(separator: " · ")
-    guard name != nil || !item.stats.isEmpty else {
+    guard name != nil || !item.stats.isEmpty || (item.rarity != .unique && TradeQuery.category(for: item) != nil) else {
       status = "對照表裡找不到「\(item.title)」，可能是新版本才加入的物品。"
       return
     }
@@ -155,16 +155,15 @@ final class PriceModel: ObservableObject {
     var isSimilar = false
     var automatic: TradeQuery.Similar?
     let allowSlack = self.allowSlack
-    if let unique = item.unique {
-      let known = dictionary.uniqueBases[unique.en] ?? []
-      let base = item.base?.en ?? (known.count == 1 ? known[0] : nil)
-      reference = await client.quote(unique: unique.en, base: base, corrupted: item.corrupted)
+    switch TradeQuery.plan(item, uniqueBases: dictionary.uniqueBases, allowSlack: allowSlack) {
+    case .unique(let uniqueName, let base):
+      reference = await client.quote(unique: uniqueName, base: base, corrupted: item.corrupted)
       guard current == generation else { return }
       if let reference { apply(reference, rates: rates) }
-      query = TradeQuery.named(unique.en, base: base)
+      query = TradeQuery.named(uniqueName, base: base)
       listTitle = "目前上架最低價"
-    } else if item.rarity == .unique, let base = item.base {
-      let quotes = await client.uniqueQuotes(base: base.en)
+    case .unidentifiedUnique(let base):
+      let quotes = await client.uniqueQuotes(base: base)
       let chinese = Dictionary(dictionary.names.filter(\.isUnique).map { ($0.en, $0.zh) }, uniquingKeysWith: { a, _ in a })
       let found = quotes.prefix(8).enumerated().map { index, entry in
         Row(id: "\(index)", left: chinese[entry.name] ?? entry.name, right: format(divine: entry.quote.divine, rates: rates))
@@ -173,31 +172,30 @@ final class PriceModel: ObservableObject {
       listTitle = "未鑑定，這個基底可能是"
       rows = found
       if found.isEmpty { status = "找不到使用這個基底的傳奇物品價格。" }
-    } else if item.unidentified, item.rarity == .rare || item.rarity == .magic, let search = TradeQuery.unidentified(item) {
+    case .unidentified(let search, let title):
       query = search
-      listTitle = "未鑑定同款最低價" + (item.unidentifiedTier.map { "（階級 \($0) 以上）" } ?? "")
-    } else if item.rarity == .rare || (item.rarity == .magic && (!item.stats.isEmpty || item.isWaystone)) || (item.isWaystone && item.fromGame) {
-      if let similar = TradeQuery.similar(item, allowSlack: allowSlack) {
-        query = similar.query
-        isSimilar = true
-        automatic = similar
-        listTitle = item.isWaystone ? "類似換界石最低價" : "類似裝備最低價"
-        listNote = similar.summary
-      } else if item.isWaystone, let base = item.base {
-        query = TradeQuery.named(nil, base: base.en)
-        listTitle = "同名物品最低價"
-      } else {
-        status = "讀不到可搜尋的詞綴。稀有裝備的價格由詞綴決定，無法只用名稱查價。"
-      }
-    } else if let base = item.base {
-      if let quote = await client.quote(currency: base.en) {
+      listTitle = title
+    case .similar(let similar, let title):
+      query = similar.query
+      isSimilar = true
+      automatic = similar
+      listTitle = title
+      listNote = similar.summary
+    case .category(let search, let title):
+      query = search
+      listTitle = title
+    case .currencyOrNamed(let base, let gem):
+      if let quote = await client.quote(currency: base) {
         guard current == generation else { return }
-        apply(quote, rates: rates, own: base.en)
+        apply(quote, rates: rates, own: base)
       } else {
-        query = TradeQuery.named(nil, base: base.en)
-        let gem = item.itemClass == "Skill Gems" || item.itemClass == "Support Gems"
+        query = TradeQuery.named(nil, base: base)
         listTitle = gem ? "同名寶石最低價（不分等級）" : "同名物品最低價"
       }
+    case .unreadableRare:
+      status = "讀不到可搜尋的詞綴。稀有裝備的價格由詞綴決定，無法只用名稱查價。"
+    case .unknown:
+      break
     }
     guard current == generation else { return }
 
