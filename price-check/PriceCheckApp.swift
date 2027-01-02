@@ -1,5 +1,7 @@
 import AppKit
+import ApplicationServices
 import Carbon
+import GameController
 import SwiftUI
 
 private let gameBundleID = "com.GGG.PathOfExile2"
@@ -48,20 +50,83 @@ final class PriceModel: ObservableObject {
   @Published var rows: [Row] = []
   @Published var status: String?
   @Published var loading = false
+  @Published var needsAccessibility = false
   @Published var page: URL?
   @Published var query = ""
   @Published var focusSearch = 0
   @Published var conditions: [TradeQuery.Condition] = []
-  @Published var showAdvanced = false
+  @Published var showAdvanced = false {
+    didSet {
+      if oldValue, !showAdvanced {
+        gamepadEditing = false
+        focusedConditionIndex = 0
+        onAdvancedClosed?()
+      }
+    }
+  }
+  @Published var gamepadEditing = false
+  @Published var focusedConditionIndex = 0
+  @Published var gamepadModeEnabled = true
+  @Published var gamepadConnected = false
+  @Published var openedFromGamepad = false
+  @Published private(set) var customSlack = 0
+  var onAdvancedClosed: (() -> Void)?
+  var onLookupFinished: (() -> Void)?
   private var wantsAdvanced = false
   private let slackPreference = SlackPreference()
   @Published private(set) var allowSlack = SlackPreference().allowed
-  func toggleSlack() {
-    allowSlack.toggle()
-    slackPreference.allowed = allowSlack
-  }
+  private var lastNonZeroSlack: Int?
   private(set) var slack = 0
   private var searched: (item: ParsedItem, looseness: Int)?
+
+  var isSearchedUnique: Bool { searched?.item.unique != nil }
+  var maxSlack: Int {
+    GamepadAdvancedEditor.maxSlack(for: conditions, isUnique: isSearchedUnique)
+  }
+  var focusedConditionID: String? {
+    guard conditions.indices.contains(focusedConditionIndex) else { return nil }
+    return conditions[focusedConditionIndex].id
+  }
+  var isSearchButtonFocused: Bool {
+    !conditions.isEmpty && focusedConditionIndex == conditions.count
+  }
+
+  func toggleSlack() {
+    if customSlack > 0 {
+      lastNonZeroSlack = customSlack
+      customSlack = 0
+      allowSlack = false
+      slackPreference.allowed = false
+    } else {
+      let upper = maxSlack
+      customSlack = upper > 0 ? min(upper, max(1, lastNonZeroSlack ?? slack)) : 0
+      if customSlack > 0 { lastNonZeroSlack = customSlack }
+      allowSlack = true
+      slackPreference.allowed = true
+    }
+  }
+
+  func adjustSlack(_ delta: Int) {
+    let upper = maxSlack
+    guard upper > 0 else {
+      customSlack = 0
+      return
+    }
+    let next = min(upper, max(0, customSlack + delta))
+    customSlack = next
+    if next > 0 { lastNonZeroSlack = next }
+  }
+
+  func cycleSlack() {
+    let next = GamepadAdvancedEditor.nextCycledSlack(customSlack, maxSlack: maxSlack)
+    customSlack = next
+    if next > 0 { lastNonZeroSlack = next }
+  }
+
+  private func clampCustomSlack() {
+    let clamped = GamepadAdvancedEditor.clampSlack(customSlack, for: conditions, isUnique: isSearchedUnique)
+    if customSlack != clamped { customSlack = clamped }
+  }
 
   let dictionary: ItemDictionary
   let client = PriceClient()
@@ -72,8 +137,10 @@ final class PriceModel: ObservableObject {
   func reset() {
     generation += 1
     title = ""; subtitle = ""; price = nil; equivalent = nil; priceNote = nil; change = nil
-    listTitle = nil; listNote = nil; rows = []; status = nil; loading = false; page = nil; query = ""
+    listTitle = nil; listNote = nil; rows = []; status = nil; loading = false; needsAccessibility = false; page = nil; query = ""
     conditions = []; showAdvanced = false; wantsAdvanced = false; searched = nil; slack = 0
+    customSlack = 0; lastNonZeroSlack = nil; gamepadEditing = false; focusedConditionIndex = 0; openedFromGamepad = false
+    onAdvancedClosed?()
   }
 
   /// Opens the advanced section now, or once the running lookup has produced it.
@@ -86,17 +153,25 @@ final class PriceModel: ObservableObject {
   func toggle(_ id: String) {
     guard let index = conditions.firstIndex(where: { $0.id == id }) else { return }
     conditions[index].selected.toggle()
+    clampCustomSlack()
+  }
+
+  func toggleFocusedCondition() {
+    guard conditions.indices.contains(focusedConditionIndex) else { return }
+    conditions[focusedConditionIndex].selected.toggle()
+    clampCustomSlack()
   }
 
   func edit(_ id: String, _ text: String) {
     guard let index = conditions.firstIndex(where: { $0.id == id }) else { return }
     conditions[index].edit(text)
+    clampCustomSlack()
   }
 
   /// Runs one search with the conditions the player picked.
   func searchSelected() async {
     guard !loading, let searched,
-          let search = TradeQuery.custom(searched.item, conditions: conditions, looseness: searched.looseness, slack: allowSlack ? slack : 0) else { return }
+          let search = TradeQuery.custom(searched.item, conditions: conditions, looseness: searched.looseness, slack: customSlack) else { return }
     generation += 1
     let current = generation
     loading = true
@@ -131,8 +206,10 @@ final class PriceModel: ObservableObject {
     Task { await show(item) }
   }
 
-  func show(_ item: ParsedItem) async {
+  func show(_ item: ParsedItem, openAdvanced: Bool = false, fromGamepad: Bool = false) async {
     reset()
+    openedFromGamepad = fromGamepad
+    wantsAdvanced = openAdvanced
     let current = generation
     let name = item.unique ?? item.base
     title = item.unique?.zh ?? (item.rarity == .rare ? item.title : item.base?.zh ?? item.title)
@@ -237,6 +314,8 @@ final class PriceModel: ObservableObject {
     if !uniqueConditions.isEmpty {
       searched = (item, 0)
       conditions = uniqueConditions
+      slack = 0
+      customSlack = 0
       showAdvanced = wantsAdvanced
       if showAdvanced { PriceLog.write("advanced section opened after lookup") }
     }
@@ -244,12 +323,15 @@ final class PriceModel: ObservableObject {
       searched = (item, automatic.looseness)
       conditions = automatic.conditions
       slack = automatic.slack
+      customSlack = allowSlack ? GamepadAdvancedEditor.clampSlack(automatic.slack, for: automatic.conditions, isUnique: item.unique != nil) : 0
+      if customSlack > 0 { lastNonZeroSlack = customSlack }
       showAdvanced = wantsAdvanced && !conditions.isEmpty
       if showAdvanced { PriceLog.write("advanced section opened after lookup") }
     }
     if price == nil, rows.isEmpty, status == nil, problems.isEmpty { status = "查不到這個物品的價格。" }
     if !problems.isEmpty { status = problems.joined(separator: "\n") }
     loading = false
+    onLookupFinished?()
   }
 
   private func present(_ result: TradeResult, rates: Rates, reference: Quote?, isSimilar: Bool) {
@@ -364,7 +446,7 @@ struct PriceView: View {
         Button(action: close) { Image(systemName: "xmark").font(.system(size: 11, weight: .bold)) }
           .buttonStyle(.plain)
           .foregroundStyle(.secondary)
-          .help("關閉（Esc）")
+          .help(model.gamepadModeEnabled ? "關閉（Esc / 手把 B）" : "關閉（Esc）")
           .accessibilityLabel("關閉")
       }
       .padding(.horizontal, 10)
@@ -395,7 +477,7 @@ struct PriceView: View {
     .frame(width: 350, alignment: .leading)
     .fixedSize(horizontal: false, vertical: true)
     .background(RoundedRectangle(cornerRadius: 12).fill(Color(red: 0.09, green: 0.09, blue: 0.1).opacity(0.97)))
-    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(gold.opacity(0.35)))
+    .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(gold.opacity(model.gamepadEditing ? 0.75 : 0.35)))
     .environment(\.colorScheme, .dark)
     .onChange(of: model.focusSearch) { _ in searching = true }
     .background(GeometryReader { proxy in
@@ -458,18 +540,45 @@ struct PriceView: View {
     if let status = model.status {
       Text(status).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
-    if model.page != nil || !model.conditions.isEmpty {
+    if model.needsAccessibility || model.page != nil || !model.conditions.isEmpty {
       HStack(spacing: 8) {
+        if model.needsAccessibility {
+          control("開啟輔助使用設定", prominent: true) {
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+              NSWorkspace.shared.open(url)
+            }
+          }
+          control("顯示程式位置") {
+            NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+          }
+        }
         if let page = model.page {
           control("在瀏覽器開啟官方市集") { NSWorkspace.shared.open(page) }
         }
         if !model.conditions.isEmpty {
           Spacer()
+          if model.gamepadModeEnabled && !model.showAdvanced && model.gamepadConnected && !model.openedFromGamepad {
+            Text("推右搖桿進階")
+              .font(.system(size: 11))
+              .foregroundStyle(gold.opacity(0.8))
+              .lineLimit(1)
+          }
           control(model.showAdvanced ? "收合進階" : "進階", icon: model.showAdvanced ? "chevron.up" : "chevron.down") {
             if model.showAdvanced { releaseFocus() }
             model.showAdvanced.toggle()
           }
         }
+      }
+    }
+    if model.gamepadModeEnabled && model.openedFromGamepad && !model.showAdvanced {
+      if !model.conditions.isEmpty {
+        Text("推右搖桿進階 · 左搖桿回遊戲 · B 關閉")
+          .font(.system(size: 11))
+          .foregroundStyle(gold.opacity(0.85))
+      } else if !model.loading {
+        Text("左搖桿／十字鍵回遊戲 · B 關閉")
+          .font(.system(size: 11))
+          .foregroundStyle(gold.opacity(0.85))
       }
     }
   }
@@ -498,25 +607,72 @@ struct PriceView: View {
       let blocked = count == 0 || invalid || model.loading
       Divider()
       VStack(alignment: .leading, spacing: 8) {
-        HStack {
-          Text("勾選搜尋條件，點數值可修改").font(.system(size: 12, weight: .medium))
-          Spacer()
-          Text("需用滑鼠操作").font(.system(size: 11))
+        if model.gamepadEditing {
+          VStack(alignment: .leading, spacing: 3) {
+            HStack {
+              Text("手把編輯模式").font(.system(size: 12, weight: .semibold)).foregroundStyle(gold)
+              Spacer()
+              Text("B 關閉").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            Text("右搖桿選 · A勾/搜尋 · RB直接搜 · RT調容錯 · 左搖桿回遊戲")
+              .font(.system(size: 11))
+              .foregroundStyle(.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+        } else if model.gamepadModeEnabled && (model.gamepadConnected || model.openedFromGamepad) {
+          VStack(alignment: .leading, spacing: 2) {
+            Text("勾選搜尋條件，點數值可修改").font(.system(size: 12, weight: .medium))
+            Text("推右搖桿或按 R3 進入手把編輯")
+              .font(.system(size: 11))
+              .foregroundStyle(gold.opacity(0.85))
+          }
+          .foregroundStyle(.secondary)
+        } else {
+          HStack {
+            Text("勾選搜尋條件，點數值可修改").font(.system(size: 12, weight: .medium))
+            Spacer()
+            Text("需用滑鼠操作").font(.system(size: 11))
+          }
+          .foregroundStyle(.secondary)
         }
-        .foregroundStyle(.secondary)
         // Leave room for the results above so the panel fits on the screen.
         let room = min(230, max(110, (NSScreen.main?.visibleFrame.height ?? 800) - 480))
-        if CGFloat(model.conditions.count) * 25 > room {
-          ScrollView { conditionList.padding(.trailing, 8) }.frame(height: room)
+        if CGFloat(model.conditions.count) * 26 > room {
+          ScrollViewReader { proxy in
+            ScrollView { conditionList.padding(.trailing, 8) }
+              .frame(height: room)
+              .onAppear {
+                guard model.gamepadEditing, let id = model.focusedConditionID else { return }
+                proxy.scrollTo(id)
+              }
+              .onChange(of: model.focusedConditionID) { id in
+                guard model.gamepadEditing, let id else { return }
+                withAnimation(.easeOut(duration: 0.1)) {
+                  proxy.scrollTo(id)
+                }
+              }
+              .onChange(of: model.gamepadEditing) { editing in
+                guard editing, let id = model.focusedConditionID else { return }
+                withAnimation(.easeOut(duration: 0.1)) {
+                  proxy.scrollTo(id)
+                }
+              }
+          }
         } else {
           conditionList
         }
-        if model.slack > 0 {
+        if model.maxSlack > 0 {
           Button { model.toggleSlack() } label: {
             HStack(spacing: 7) {
-              checkbox(model.allowSlack)
-              Text("允許少符合 \(model.slack) 項詞綴").foregroundStyle(.secondary)
+              checkbox(model.customSlack > 0)
+              Text(model.customSlack > 0 ? "允許少符合 \(model.customSlack) 項詞綴" : "全部符合（0 項可缺）")
+                .foregroundStyle(.secondary)
               Spacer()
+              if model.gamepadEditing {
+                Text("RT 切換 · Y −")
+                  .font(.system(size: 10))
+                  .foregroundStyle(.secondary)
+              }
             }
             .font(.system(size: 12))
             .contentShape(Rectangle())
@@ -524,10 +680,22 @@ struct PriceView: View {
           .buttonStyle(.plain)
           .focusable(false)
         }
+        let searchFocused = model.gamepadEditing && model.isSearchButtonFocused
         HStack(spacing: 8) {
           control("用所選 \(count) 項條件搜尋", prominent: true, action: submit)
             .disabled(blocked)
             .opacity(blocked ? 0.45 : 1)
+            .padding(2)
+            .overlay(
+              RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(searchFocused ? Color.white.opacity(0.95) : Color.clear, lineWidth: 2)
+            )
+            .shadow(color: searchFocused ? gold.opacity(0.65) : .clear, radius: 5)
+          if searchFocused && !blocked {
+            Text("按 A 搜尋")
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(gold)
+          }
           if invalid { Text("請輸入數字").font(.system(size: 11)).foregroundStyle(.red) }
         }
       }
@@ -547,7 +715,8 @@ struct PriceView: View {
 
   private var conditionList: some View {
     VStack(alignment: .leading, spacing: 2) {
-      ForEach(model.conditions) { condition in
+      ForEach(Array(model.conditions.enumerated()), id: \.element.id) { index, condition in
+        let focused = model.gamepadEditing && model.focusedConditionIndex == index
         HStack(spacing: 4) {
           Button { model.toggle(condition.id) } label: {
             HStack(alignment: .firstTextBaseline, spacing: 7) {
@@ -577,6 +746,11 @@ struct PriceView: View {
           }
         }
         .font(.system(size: 12))
+        .padding(.horizontal, 4)
+        .padding(.vertical, 1)
+        .background(RoundedRectangle(cornerRadius: 5).fill(focused ? gold.opacity(0.16) : .clear))
+        .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(focused ? gold.opacity(0.75) : .clear, lineWidth: 1))
+        .id(condition.id)
       }
     }
   }
@@ -695,6 +869,19 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   private var copyKeyDown = false
   private var hold = CopyHold()
   private var pendingCopy: (pressed: Date, control: Bool)?
+  private let launchOptions = PriceCheckLaunchOptions.parse(arguments: CommandLine.arguments)
+  private var gamepadHold = GamepadHold()
+  private var gamepadHoldTimer: Timer?
+  private var gamepadEdit = GamepadAdvancedEditor()
+  private var gamepadEditTimer: Timer?
+  private var enteringGamepadEdit = false
+  private var enteringGamepadFocus = false
+  private var focusReturnGeneration = 0
+  private var pendingGamepadTrigger: Date?
+  private var gamepadWantsAdvanced = false
+  private var sendingSyntheticCopy = false
+  private var panelFromGamepad = false
+  private var accessibilityPrompted = false
   private var activity: NSObjectProtocol?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
@@ -709,15 +896,23 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
       return
     }
     model = PriceModel(dictionary: dictionary)
+    model.gamepadModeEnabled = launchOptions.gamepadModeEnabled
+    model.onAdvancedClosed = { [weak self] in self?.resetGamepadEditMode() }
+    model.onLookupFinished = { [weak self] in self?.completePendingGamepadEdit() }
     buildPanel()
     buildMenu()
     installHandler()
+    if launchOptions.gamepadModeEnabled {
+      setupGamepads()
+    }
 
     let center = NSWorkspace.shared.notificationCenter
     center.addObserver(self, selector: #selector(frontAppChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: NSApplication.didBecomeActiveNotification, object: nil)
+    NotificationCenter.default.addObserver(self, selector: #selector(appDidResignActive), name: NSApplication.didResignActiveNotification, object: nil)
     frontAppChanged()
-    PriceLog.write("started, key state access \(CGPreflightListenEventAccess())")
-    if CommandLine.arguments.contains("--from-launcher") {
+    PriceLog.write("started, gamepadMode \(launchOptions.gamepadModeEnabled), key state access \(CGPreflightListenEventAccess())")
+    if launchOptions.fromLauncher {
       center.addObserver(self, selector: #selector(appTerminated), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
     }
 
@@ -785,6 +980,11 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let hint = NSMenuItem(title: "遊戲中指著物品按 ⌃ Control + C", action: nil, keyEquivalent: "")
     hint.isEnabled = false
     menu.addItem(hint)
+    if launchOptions.gamepadModeEnabled {
+      let gamepadHint = NSMenuItem(title: "手把：長按 L3 查價/進階，右搖桿/R3 編輯（B 關閉）", action: nil, keyEquivalent: "")
+      gamepadHint.isEnabled = false
+      menu.addItem(gamepadHint)
+    }
     menu.addItem(item("搜尋物品價格…", #selector(openSearch)))
     menu.addItem(.separator())
 
@@ -837,8 +1037,21 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
   }
 
   @objc private func frontAppChanged() {
-    watchClipboard(isGame(NSWorkspace.shared.frontmostApplication))
+    syncFrontmostState(reason: "frontAppChanged")
+  }
+
+  private func syncFrontmostState(reason: String) {
+    let front = NSWorkspace.shared.frontmostApplication
+    let inGame = isGame(front)
+    let isSelfFront = front?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+    let inGamepadPanel = launchOptions.gamepadModeEnabled && panel.isVisible && panelFromGamepad && (NSApp.isActive || isSelfFront)
+    let hadTimer = clipboardTimer != nil
+    watchClipboard(inGame, preserveGamepadHold: inGamepadPanel)
+    updateGamepadHoldTimer()
     updateEscape()
+    if reason == "frontAppChanged" || hadTimer != (clipboardTimer != nil) {
+      PriceLog.write("\(reason): front=\(front?.bundleIdentifier ?? "-") inGame=\(inGame) appActive=\(NSApp.isActive) panelVisible=\(panel.isVisible) clipboardTimer=\(clipboardTimer != nil)")
+    }
   }
 
   private func updateEscape() {
@@ -847,16 +1060,692 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     if !wanted { release(&escapeKey) }
   }
 
+  @objc private func appDidBecomeActive() {
+    updateGamepadHoldTimer()
+    updateEscape()
+  }
+
+  @objc private func appDidResignActive() {
+    exitGamepadEditMode(returnToGame: false)
+    updateGamepadHoldTimer()
+  }
+
+  // MARK: Gamepad
+
+  private func setupGamepads() {
+    GCController.shouldMonitorBackgroundEvents = true
+    let center = NotificationCenter.default
+    center.addObserver(self, selector: #selector(gamepadConnected(_:)), name: .GCControllerDidConnect, object: nil)
+    center.addObserver(self, selector: #selector(gamepadDisconnected(_:)), name: .GCControllerDidDisconnect, object: nil)
+    for controller in GCController.controllers() {
+      attachGamepad(controller)
+    }
+    updateGamepadAvailability()
+  }
+
+  @objc private func gamepadConnected(_ notification: Notification) {
+    guard let controller = notification.object as? GCController else { return }
+    attachGamepad(controller)
+    updateGamepadAvailability()
+    handleGamepadL3Change()
+  }
+
+  @objc private func gamepadDisconnected(_ notification: Notification) {
+    if let controller = notification.object as? GCController {
+      PriceLog.write("gamepad disconnected: \(controller.vendorName ?? "unknown")")
+    }
+    updateGamepadAvailability()
+    handleGamepadL3Change()
+  }
+
+  private func updateGamepadAvailability() {
+    model.gamepadConnected = GCController.controllers().contains { $0.extendedGamepad != nil }
+  }
+
+  private func attachGamepad(_ controller: GCController) {
+    controller.handlerQueue = .main
+    guard let gamepad = controller.extendedGamepad else { return }
+    PriceLog.write("gamepad connected: \(controller.vendorName ?? "unknown")")
+    gamepad.leftThumbstickButton?.pressedChangedHandler = { [weak self] _, _, _ in
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadL3Change()
+        }
+      }
+    }
+    gamepad.rightThumbstickButton?.pressedChangedHandler = { [weak self] _, _, pressed in
+      guard pressed else { return }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadR3Pressed()
+        }
+      }
+    }
+    gamepad.rightThumbstick.valueChangedHandler = { [weak self] _, _, yValue in
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadRightStick(y: Double(yValue))
+        }
+      }
+    }
+    gamepad.buttonA.pressedChangedHandler = { [weak self] _, _, pressed in
+      guard pressed else { return }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadButtonA()
+        }
+      }
+    }
+    gamepad.rightShoulder.pressedChangedHandler = { [weak self] _, _, pressed in
+      guard pressed else { return }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadRightShoulder()
+        }
+      }
+    }
+    gamepad.rightTrigger.valueChangedHandler = { [weak self] _, value, pressed in
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadRightTrigger(value: Double(value), pressed: pressed)
+        }
+      }
+    }
+    gamepad.buttonX.pressedChangedHandler = { [weak self] _, _, pressed in
+      guard pressed else { return }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadButtonX()
+        }
+      }
+    }
+    gamepad.buttonY.pressedChangedHandler = { [weak self] _, _, pressed in
+      guard pressed else { return }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadButtonY()
+        }
+      }
+    }
+    gamepad.buttonB.pressedChangedHandler = { [weak self] _, _, pressed in
+      guard pressed else { return }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadButtonB()
+        }
+      }
+    }
+    gamepad.leftThumbstick.valueChangedHandler = { [weak self] _, xValue, yValue in
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadLeftStick(x: Double(xValue), y: Double(yValue))
+        }
+      }
+    }
+    gamepad.dpad.valueChangedHandler = { [weak self] dpad, _, _ in
+      let up = dpad.up.isPressed
+      let down = dpad.down.isPressed
+      let left = dpad.left.isPressed
+      let right = dpad.right.isPressed
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          self?.handleGamepadDPad(up: up, down: down, left: left, right: right)
+        }
+      }
+    }
+  }
+
+  private func anyL3Pressed() -> Bool {
+    GCController.controllers().contains { $0.extendedGamepad?.leftThumbstickButton?.isPressed == true }
+  }
+
+  private func activeRightStickY() -> Double {
+    var best = 0.0
+    for controller in GCController.controllers() {
+      guard let y = controller.extendedGamepad?.rightThumbstick.yAxis.value else { continue }
+      if abs(Double(y)) > abs(best) { best = Double(y) }
+    }
+    return best
+  }
+
+  private func anyRightTriggerPressed() -> Bool {
+    GCController.controllers().contains { controller in
+      guard let rt = controller.extendedGamepad?.rightTrigger else { return false }
+      return rt.isPressed || Double(rt.value) >= GamepadAdvancedEditor.triggerPressThreshold
+    }
+  }
+
+  private var hasGamepadPanelFocus: Bool {
+    launchOptions.gamepadModeEnabled
+      && panel.isVisible
+      && panelFromGamepad
+      && (NSApp.isActive || panel.isKeyWindow)
+  }
+
+  private var hasGamepadFocusContext: Bool {
+    launchOptions.gamepadModeEnabled
+      && panel.isVisible
+      && !model.needsAccessibility
+      && (gamepadEdit.isEditing || isGame(NSWorkspace.shared.frontmostApplication) || NSApp.isActive || panel.isKeyWindow)
+  }
+
+  private var canUseGamepadEdit: Bool {
+    guard hasGamepadFocusContext else { return false }
+    if gamepadEdit.isEditing {
+      return model.showAdvanced && !model.conditions.isEmpty
+    }
+    return !model.conditions.isEmpty || model.loading
+  }
+
+  private func handleGamepadL3Change() {
+    guard launchOptions.gamepadModeEnabled else { return }
+    let inGame = isGame(NSWorkspace.shared.frontmostApplication)
+    if inGame && clipboardTimer == nil {
+      watchClipboard(true)
+      PriceLog.write("handleGamepadL3Change: restored clipboardTimer while PoE 2 is frontmost")
+    }
+    let stage2Allowed = inGame || hasGamepadPanelFocus
+    switch gamepadHold.updateEvent(
+      pressed: anyL3Pressed(),
+      active: inGame,
+      canCompleteStage2: stage2Allowed,
+      now: Date()
+    ) {
+    case .none:
+      break
+    case .triggerPriceCheck:
+      triggerGamepadPriceCheck()
+    case .openAdvanced:
+      triggerGamepadAdvanced()
+    }
+    updateGamepadHoldTimer()
+  }
+
+  private func updateGamepadHoldTimer() {
+    let inGame = isGame(NSWorkspace.shared.frontmostApplication)
+    let needsTimer = GamepadHoldTimerPolicy.needsHoldTimer(
+      gamepadModeEnabled: launchOptions.gamepadModeEnabled,
+      inGame: inGame,
+      hasGamepadPanelFocus: hasGamepadPanelFocus,
+      clipboardTimerActive: clipboardTimer != nil,
+      isHolding: gamepadHold.isHolding,
+      hasFiredAdvanced: gamepadHold.hasFiredAdvanced
+    )
+    if needsTimer {
+      guard gamepadHoldTimer == nil else { return }
+      let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
+        MainActor.assumeIsolated {
+          self?.handleGamepadL3Change()
+        }
+      }
+      timer.tolerance = 0.01
+      RunLoop.main.add(timer, forMode: .common)
+      gamepadHoldTimer = timer
+    } else {
+      stopGamepadHoldTimer()
+    }
+  }
+
+  private func stopGamepadHoldTimer() {
+    gamepadHoldTimer?.invalidate()
+    gamepadHoldTimer = nil
+  }
+
+  private func handleGamepadR3Pressed() {
+    guard launchOptions.gamepadModeEnabled else { return }
+    let action = gamepadEdit.pressR3(
+      eligible: canUseGamepadEdit,
+      conditionCount: model.conditions.count,
+      loading: model.loading,
+      rightTriggerCurrentlyPressed: anyRightTriggerPressed()
+    )
+    executeGamepadAdvancedAction(action)
+  }
+
+  private func handleGamepadRightStick(y: Double) {
+    guard launchOptions.gamepadModeEnabled else { return }
+    let action = gamepadEdit.updateRightStick(
+      y: y,
+      eligible: canUseGamepadEdit,
+      conditionCount: model.conditions.count,
+      loading: model.loading,
+      now: Date(),
+      rightTriggerCurrentlyPressed: anyRightTriggerPressed()
+    )
+    executeGamepadAdvancedAction(action)
+  }
+
+  private func completePendingGamepadEdit() {
+    guard launchOptions.gamepadModeEnabled else { return }
+    let eligible = GamepadAdvancedEditor.canActivate(
+      panelVisible: panel.isVisible,
+      needsAccessibility: model.needsAccessibility,
+      conditionCount: model.conditions.count,
+      appOrGameFocused: isGame(NSWorkspace.shared.frontmostApplication) || NSApp.isActive || panel.isKeyWindow
+    )
+    if gamepadEdit.wantsEditAfterLoad {
+      let action = gamepadEdit.completePendingEnter(
+        eligible: eligible,
+        conditionCount: model.conditions.count,
+        rightTriggerCurrentlyPressed: anyRightTriggerPressed()
+      )
+      executeGamepadAdvancedAction(action)
+      return
+    }
+    if panelFromGamepad && model.showAdvanced && eligible && !gamepadEdit.isEditing {
+      let action = gamepadEdit.enterImmediate(
+        conditionCount: model.conditions.count,
+        rightTriggerCurrentlyPressed: anyRightTriggerPressed()
+      )
+      executeGamepadAdvancedAction(action)
+    }
+  }
+
+  private func handleGamepadButtonA() {
+    guard launchOptions.gamepadModeEnabled else { return }
+    executeGamepadAdvancedAction(gamepadEdit.pressA(conditionCount: model.conditions.count))
+  }
+
+  private func handleGamepadRightShoulder() {
+    guard launchOptions.gamepadModeEnabled else { return }
+    executeGamepadAdvancedAction(gamepadEdit.pressRB())
+  }
+
+  private func handleGamepadRightTrigger(value: Double, pressed: Bool) {
+    guard launchOptions.gamepadModeEnabled else { return }
+    executeGamepadAdvancedAction(gamepadEdit.updateRightTrigger(value: value, pressed: pressed))
+  }
+
+  private func handleGamepadButtonX() {
+    guard launchOptions.gamepadModeEnabled else { return }
+    executeGamepadAdvancedAction(gamepadEdit.pressX())
+  }
+
+  private func handleGamepadButtonY() {
+    guard launchOptions.gamepadModeEnabled else { return }
+    executeGamepadAdvancedAction(gamepadEdit.pressY())
+  }
+
+  private func handleGamepadLeftStick(x: Double, y: Double) {
+    guard launchOptions.gamepadModeEnabled else { return }
+    executeGamepadAdvancedAction(gamepadEdit.updateLeftStick(x: x, y: y, panelFocused: hasGamepadPanelFocus))
+  }
+
+  private func handleGamepadDPad(up: Bool, down: Bool, left: Bool, right: Bool) {
+    guard launchOptions.gamepadModeEnabled else { return }
+    executeGamepadAdvancedAction(gamepadEdit.pressDPad(up: up, down: down, left: left, right: right, panelFocused: hasGamepadPanelFocus))
+  }
+
+  private func executeGamepadAdvancedAction(_ action: GamepadAdvancedAction) {
+    switch action {
+    case .none:
+      break
+    case .queueEnterOnLoad:
+      let result = model.openAdvanced()
+      PriceLog.write("gamepad R-side edit queued while lookup is loading (\(result))")
+    case .entered(let index):
+      enterGamepadEditMode(index: index)
+    case .moved(let index):
+      model.focusedConditionIndex = index
+    case .toggleSelected(let index):
+      model.focusedConditionIndex = index
+      model.toggleFocusedCondition()
+    case .adjustSlack(let delta):
+      model.adjustSlack(delta)
+      PriceLog.write("gamepad slack adjusted to \(model.customSlack)/\(model.maxSlack)")
+    case .cycleSlack:
+      model.cycleSlack()
+      PriceLog.write("gamepad slack cycled to \(model.customSlack)/\(model.maxSlack)")
+    case .search:
+      guard !model.loading,
+            model.conditions.contains(where: \.selected),
+            !model.conditions.contains(where: { $0.selected && $0.isInvalid }) else { return }
+      PriceLog.write("gamepad triggered custom search (slack \(model.customSlack))")
+      Task { await model.searchSelected() }
+    case .returnToGame:
+      exitGamepadEditMode(returnToGame: true)
+    case .closePanel:
+      PriceLog.write("gamepad B pressed in edit mode, hiding panel and returning to PoE 2")
+      let shouldActivate = GamepadFocusReturnPolicy.shouldActivateGame(
+        appIsActive: NSApp.isActive,
+        panelIsKey: panel.isKeyWindow,
+        gameIsFrontmost: isGame(NSWorkspace.shared.frontmostApplication)
+      )
+      hide()
+      if shouldActivate {
+        activateGame(keepPanelVisible: false)
+      }
+    }
+  }
+
+  private func grabGamepadPanelFocus() {
+    focusReturnGeneration += 1
+    enteringGamepadFocus = true
+    defer { enteringGamepadFocus = false }
+    NSApp.activate(ignoringOtherApps: true)
+    panel.wantsKey = true
+    panel.makeKeyAndOrderFront(nil)
+    panel.makeFirstResponder(nil)
+    updateGamepadHoldTimer()
+    PriceLog.write("gamepad panel grabbed focus on present")
+  }
+
+  private func enterGamepadEditMode(index: Int) {
+    focusReturnGeneration += 1
+    enteringGamepadEdit = true
+    defer { enteringGamepadEdit = false }
+    let openedFromCompact = !model.showAdvanced
+    if openedFromCompact {
+      model.showAdvanced = true
+    }
+    model.focusedConditionIndex = index
+    model.gamepadEditing = true
+    NSApp.activate(ignoringOtherApps: true)
+    panel.wantsKey = true
+    panel.makeKeyAndOrderFront(nil)
+    panel.makeFirstResponder(nil)
+    startGamepadEditTimer()
+    updateEscape()
+    PriceLog.write("gamepad edit mode entered (row \(index)\(openedFromCompact ? ", auto-opened advanced" : ""))")
+  }
+
+  private func exitGamepadEditMode(returnToGame: Bool) {
+    guard !enteringGamepadEdit && !enteringGamepadFocus else { return }
+    let wasEditing = gamepadEdit.isEditing || model.gamepadEditing
+    let hadPanelFocus = hasGamepadPanelFocus
+    gamepadEdit.exitEditMode()
+    stopGamepadEditTimer()
+    model.gamepadEditing = false
+    if returnToGame {
+      let front = NSWorkspace.shared.frontmostApplication
+      if wasEditing {
+        PriceLog.write("gamepad edit mode exited, returning focus to PoE 2 (appActive=\(NSApp.isActive), panelKey=\(panel.isKeyWindow), front=\(front?.bundleIdentifier ?? "-"))")
+      } else if hadPanelFocus {
+        PriceLog.write("gamepad L-side input detected, returning focus to PoE 2 (appActive=\(NSApp.isActive), panelKey=\(panel.isKeyWindow), front=\(front?.bundleIdentifier ?? "-"))")
+      }
+      returnFocusToGame(keepPanelVisible: true)
+    } else if wasEditing {
+      PriceLog.write("gamepad edit mode exited")
+    }
+  }
+
+  /// Hands active-app and keyboard focus back to PoE 2 without calling `orderOut`/`orderFrontRegardless`
+  /// before activation (which can leave an accessory app stuck as frontmost on macOS 14+/27.3).
+  private func returnFocusToGame(keepPanelVisible: Bool) {
+    panel.wantsKey = false
+    panel.makeFirstResponder(nil)
+    if !keepPanelVisible {
+      panel.orderOut(nil)
+    }
+    let shouldActivate = GamepadFocusReturnPolicy.shouldActivateGame(
+      appIsActive: NSApp.isActive,
+      panelIsKey: panel.isKeyWindow,
+      gameIsFrontmost: isGame(NSWorkspace.shared.frontmostApplication)
+    )
+    if shouldActivate {
+      activateGame(keepPanelVisible: keepPanelVisible)
+    } else {
+      syncFrontmostState(reason: "returnFocusToGameAlreadyInGame")
+    }
+    updateEscape()
+  }
+
+  private func resetGamepadEditMode() {
+    gamepadEdit.reset()
+    stopGamepadEditTimer()
+    model.gamepadEditing = false
+    model.focusedConditionIndex = 0
+  }
+
+  private func startGamepadEditTimer() {
+    guard gamepadEditTimer == nil else { return }
+    let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
+      MainActor.assumeIsolated {
+        guard let self, self.gamepadEdit.isEditing else {
+          self?.stopGamepadEditTimer()
+          return
+        }
+        self.handleGamepadRightStick(y: self.activeRightStickY())
+      }
+    }
+    timer.tolerance = 0.01
+    RunLoop.main.add(timer, forMode: .common)
+    gamepadEditTimer = timer
+  }
+
+  private func stopGamepadEditTimer() {
+    gamepadEditTimer?.invalidate()
+    gamepadEditTimer = nil
+  }
+
+  private func activateGame(keepPanelVisible: Bool = false) {
+    guard let game = NSWorkspace.shared.runningApplications.first(where: isGame) else { return }
+    focusReturnGeneration += 1
+    let gen = focusReturnGeneration
+    var activated = false
+    if #available(macOS 14.0, *) {
+      if NSApp.isActive {
+        NSApp.yieldActivation(to: game)
+        activated = game.activate(from: NSRunningApplication.current, options: [.activateAllWindows])
+      }
+      if !activated {
+        activated = game.activate(options: [.activateAllWindows])
+      }
+    } else {
+      activated = game.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+    }
+    if NSApp.isActive {
+      NSApp.deactivate()
+    }
+    let frontAfter = NSWorkspace.shared.frontmostApplication
+    PriceLog.write("activateGame: target pid=\(game.processIdentifier) ok=\(activated) keepPanel=\(keepPanelVisible) appActive=\(NSApp.isActive) frontAfter=\(frontAfter?.bundleIdentifier ?? "-")")
+    syncFrontmostState(reason: "activateGame")
+
+    // Verify shortly after yielding that macOS actually transferred frontmost status and
+    // restarted clipboard/L3 monitoring; retry once if WindowServer left us active.
+    Task { @MainActor [weak self] in
+      try? await Task.sleep(nanoseconds: 80_000_000)
+      guard let self, self.focusReturnGeneration == gen else { return }
+      let front = NSWorkspace.shared.frontmostApplication
+      if !isGame(front) && (NSApp.isActive || front?.processIdentifier == ProcessInfo.processInfo.processIdentifier) {
+        if !keepPanelVisible {
+          self.panel.orderOut(nil)
+        } else if self.panel.isKeyWindow {
+          self.panel.wantsKey = false
+          self.panel.orderOut(nil)
+          self.panel.orderFrontRegardless()
+        }
+        let retried: Bool
+        if #available(macOS 14.0, *) {
+          NSApp.yieldActivation(to: game)
+          retried = game.activate(from: NSRunningApplication.current, options: [.activateAllWindows])
+            || game.activate(options: [.activateAllWindows])
+        } else {
+          retried = game.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        }
+        if NSApp.isActive { NSApp.deactivate() }
+        PriceLog.write("postActivateGame retry: ok=\(retried) appActive=\(NSApp.isActive) front=\(NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "-")")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        guard self.focusReturnGeneration == gen else { return }
+      }
+      self.syncFrontmostState(reason: "postActivateGame")
+    }
+  }
+
+  private func handleGamepadButtonB() {
+    guard launchOptions.gamepadModeEnabled, panel.isVisible else { return }
+    if gamepadEdit.isEditing {
+      executeGamepadAdvancedAction(gamepadEdit.pressB())
+      return
+    }
+    guard panelFromGamepad || isGame(NSWorkspace.shared.frontmostApplication) || NSApp.isActive else { return }
+    let shouldActivate = GamepadFocusReturnPolicy.shouldActivateGame(
+      appIsActive: NSApp.isActive,
+      panelIsKey: panel.isKeyWindow,
+      gameIsFrontmost: isGame(NSWorkspace.shared.frontmostApplication)
+    )
+    PriceLog.write("gamepad B pressed, hiding panel (shouldActivate=\(shouldActivate))")
+    hide()
+    if shouldActivate {
+      activateGame(keepPanelVisible: false)
+    }
+  }
+
+  private func checkGamepadEventPermission() -> GamepadEventPermission {
+    let targetTrusted: Bool?
+    if #available(macOS 27.3, *) {
+      let targetKey = kAXTrustedCheckOptionTargetBundleIdentifier as String
+      targetTrusted = AXIsProcessTrustedWithOptions([targetKey: gameBundleID] as CFDictionary)
+    } else {
+      targetTrusted = nil
+    }
+    return GamepadEventPermission(
+      axTrusted: AXIsProcessTrusted(),
+      postEventAllowed: CGPreflightPostEventAccess(),
+      targetTrusted: targetTrusted
+    )
+  }
+
+  private func triggerGamepadPriceCheck() {
+    guard let game = NSWorkspace.shared.frontmostApplication, isGame(game) else { return }
+    let permission = checkGamepadEventPermission()
+    guard permission.canPostEvents else {
+      handleMissingAccessibility(permission)
+      return
+    }
+    let methods = GamepadEventDelivery.plan(for: permission)
+    PriceLog.write("gamepad L3 long press triggered (ax: \(permission.axTrusted), postEvent: \(permission.postEventAllowed), target: \(permission.targetTrusted.map(String.init) ?? "n/a"), pid: \(game.processIdentifier)), sending Control+C via \(methods.map(\.rawValue).joined(separator: " -> "))")
+    pendingGamepadTrigger = Date()
+    gamepadWantsAdvanced = false
+    pendingCopy = nil
+    hold = CopyHold()
+    sendControlC(to: game.processIdentifier, methods: methods)
+  }
+
+  private func triggerGamepadAdvanced() {
+    let inGameOrGamepadPanel = isGame(NSWorkspace.shared.frontmostApplication) || hasGamepadPanelFocus
+    guard inGameOrGamepadPanel else { return }
+    guard !model.needsAccessibility else { return }
+    if pendingGamepadTrigger != nil {
+      gamepadWantsAdvanced = true
+      PriceLog.write("gamepad L3 sustained hold detected, waiting for copy")
+      return
+    }
+    guard panel.isVisible else { return }
+    let result = model.openAdvanced()
+    PriceLog.write("gamepad L3 sustained hold detected, \(result)")
+    if result == "opened", panelFromGamepad, !model.conditions.isEmpty, !gamepadEdit.isEditing {
+      let action = gamepadEdit.enterImmediate(
+        conditionCount: model.conditions.count,
+        rightTriggerCurrentlyPressed: anyRightTriggerPressed()
+      )
+      executeGamepadAdvancedAction(action)
+    }
+  }
+
+  private func handleMissingAccessibility(_ permission: GamepadEventPermission) {
+    let shouldPrompt = !accessibilityPrompted
+    accessibilityPrompted = true
+    PriceLog.write("gamepad L3 long press needs accessibility (ax: \(permission.axTrusted), postEvent: \(permission.postEventAllowed), target: \(permission.targetTrusted.map(String.init) ?? "n/a"), prompt: \(shouldPrompt))")
+    if shouldPrompt {
+      if #available(macOS 27.3, *) {
+        let promptKey = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        let targetKey = kAXTrustedCheckOptionTargetBundleIdentifier as String
+        _ = AXIsProcessTrustedWithOptions([
+          promptKey: true,
+          targetKey: gameBundleID,
+        ] as CFDictionary)
+      } else if !permission.postEventAllowed {
+        _ = CGRequestPostEventAccess()
+      } else if !permission.axTrusted {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+      }
+    }
+    model.reset()
+    model.title = "需要「輔助使用」權限"
+    if permission.likelyStaleEntry {
+      model.status = "手把長按 L3 尚無法送出 ⌃ Control + C（系統可能仍留有舊版簽章紀錄）。\n請開啟「系統設定 → 輔助使用」，將舊的「PoE2 查價」按「−」移除，再點「顯示程式位置」把「PoE2 查價」拖進列表開啟，最後重開查價器。"
+    } else {
+      model.status = "手把長按 L3 需要「輔助使用」權限才能自動送出 ⌃ Control + C。\n請在「系統設定 → 隱私權與安全性 → 輔助使用」開啟「PoE2 查價」（或允許控制 Path of Exile 2），再重新開啟查價器。"
+    }
+    model.needsAccessibility = true
+    present(fromGamepad: true)
+  }
+
+  private func sendControlC(to gamePid: pid_t, methods: [GamepadEventDelivery]) {
+    guard !sendingSyntheticCopy else { return }
+    sendingSyntheticCopy = true
+    let baselineCount = NSPasteboard.general.changeCount
+    Task { @MainActor in
+      defer { sendingSyntheticCopy = false }
+      for (index, method) in methods.enumerated() {
+        if index > 0 {
+          guard pendingGamepadTrigger != nil,
+                NSPasteboard.general.changeCount == baselineCount,
+                isGame(NSWorkspace.shared.frontmostApplication) else {
+            return
+          }
+          PriceLog.write("gamepad L3 Control+C retrying via \(method.rawValue) (pid \(gamePid))")
+        }
+        guard let source = CGEventSource(stateID: .privateState),
+              let ctrlDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Control), keyDown: true),
+              let cDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
+              let cUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false),
+              let ctrlUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_Control), keyDown: false) else {
+          PriceLog.write("failed to create synthetic Control+C events")
+          return
+        }
+        ctrlDown.flags.insert(.maskControl)
+        cDown.flags.insert(.maskControl)
+        cUp.flags.insert(.maskControl)
+        ctrlUp.flags.remove(.maskControl)
+
+        let post: (CGEvent) -> Void = { event in
+          switch method {
+          case .sessionTap: event.post(tap: .cgSessionEventTap)
+          case .processPid: event.postToPid(gamePid)
+          case .hidTap: event.post(tap: .cghidEventTap)
+          }
+        }
+        post(ctrlDown)
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        post(cDown)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        post(cUp)
+        try? await Task.sleep(nanoseconds: 15_000_000)
+        post(ctrlUp)
+
+        if index + 1 < methods.count {
+          for _ in 0..<10 {
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            if NSPasteboard.general.changeCount != baselineCount || pendingGamepadTrigger == nil {
+              PriceLog.write("gamepad L3 Control+C succeeded via \(method.rawValue)")
+              return
+            }
+          }
+        }
+      }
+    }
+  }
+
   // MARK: Price check
 
   /// Shows the price when the player copies an item with the game's own ⌃C.
   /// This needs no permission.
-  private func watchClipboard(_ inGame: Bool) {
+  private func watchClipboard(_ inGame: Bool, preserveGamepadHold: Bool = false) {
     if !inGame {
       clipboardTimer?.invalidate()
       clipboardTimer = nil
       pendingCopy = nil
       hold = CopyHold()
+      if !preserveGamepadHold {
+        pendingGamepadTrigger = nil
+        gamepadWantsAdvanced = false
+        if launchOptions.gamepadModeEnabled {
+          gamepadHold.reset(currentlyPressed: anyL3Pressed())
+        }
+      }
       if let activity { ProcessInfo.processInfo.endActivity(activity) }
       activity = nil
     } else if clipboardTimer == nil {
@@ -865,6 +1754,9 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
         options: .userInitiatedAllowingIdleSystemSleep, reason: "Watching for copied items")
       clipboardCount = NSPasteboard.general.changeCount
       lastTick = Date()
+      if launchOptions.gamepadModeEnabled {
+        gamepadHold.reset(currentlyPressed: anyL3Pressed())
+      }
       let timer = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in
         MainActor.assumeIsolated { self?.checkClipboard() }
       }
@@ -878,9 +1770,25 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     let gap = -lastTick.timeIntervalSinceNow
     lastTick = Date()
     if gap > 0.5 { PriceLog.write("clipboard check was \(Int(gap * 1000)) ms late") }
+    if launchOptions.gamepadModeEnabled {
+      handleGamepadL3Change()
+    }
     let pasteboard = NSPasteboard.general
     let count = pasteboard.changeCount
-    checkCopyKey(copied: count != clipboardCount)
+    if pendingGamepadTrigger != nil || sendingSyntheticCopy {
+      pendingCopy = nil
+      copyKeyDown = false
+      if let trigger = pendingGamepadTrigger, !sendingSyntheticCopy, count == clipboardCount, Date().timeIntervalSince(trigger) > 1.1 {
+        pendingGamepadTrigger = nil
+        gamepadWantsAdvanced = false
+        PriceLog.write("gamepad L3 long press, game copied nothing")
+        model.reset()
+        model.status = "遊戲沒有複製到物品。請先選取物品，再長按手把 L3。"
+        present(fromGamepad: true)
+      }
+    } else {
+      checkCopyKey(copied: count != clipboardCount)
+    }
     if hold.isActive {
       if hold.update(keySample(), now: Date()) {
         PriceLog.write("Control+C long press detected, \(model.openAdvanced())")
@@ -890,16 +1798,25 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     // The new text can arrive a moment after the count changes, so try again on the next tick.
     guard count != clipboardCount, let text = pasteboard.string(forType: .string) else { return }
     clipboardCount = count
+    let now = Date()
+    let fromGamepad = pendingGamepadTrigger.map { now.timeIntervalSince($0) <= 1.5 } ?? false
+    let openAdvancedFromGamepad = fromGamepad && gamepadWantsAdvanced
+    pendingGamepadTrigger = nil
+    gamepadWantsAdvanced = false
     let item = model.dictionary.parse(text).flatMap { $0.fromGame ? $0 : nil }
     // Holding the keys can make the game copy the same item again.
     if item != nil, !panel.isKeyWindow {
-      let repeated = hold.isRepeat(text, keys: keySample(), now: Date())
-      if let report = hold.report { PriceLog.write(report) }
-      if repeated { return }
+      if fromGamepad {
+        hold = CopyHold()
+      } else {
+        let repeated = hold.isRepeat(text, keys: keySample(), now: now)
+        if let report = hold.report { PriceLog.write(report) }
+        if repeated { return }
+      }
     }
     log(text, item)
     guard let item else { return }
-    Task { await display(item, at: NSEvent.mouseLocation, started: Date()) }
+    Task { await display(item, at: NSEvent.mouseLocation, fromGamepad: fromGamepad, openAdvanced: openAdvancedFromGamepad, started: now) }
   }
 
   private func keySample() -> KeySample {
@@ -930,13 +1847,13 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     present(at: NSEvent.mouseLocation)
   }
 
-  private func display(_ item: ParsedItem, at mouse: NSPoint, started: Date) async {
+  private func display(_ item: ParsedItem, at mouse: NSPoint, fromGamepad: Bool = false, openAdvanced: Bool = false, started: Date) async {
     model.reset()
-    let lookup = Task { await model.show(item) }
+    let lookup = Task { await model.show(item, openAdvanced: openAdvanced, fromGamepad: fromGamepad) }
     await Task.yield()
-    present(at: mouse)
+    present(at: mouse, fromGamepad: fromGamepad)
     await lookup.value
-    PriceLog.write("shown after \(milliseconds(since: started)) ms, rows \(model.rows.count), price \(model.price ?? "-"), status \(model.status ?? "-")\(model.listNote.map { ", \($0)" } ?? "")\(model.rows.isEmpty ? "" : ", listings " + model.rows.map(\.left).joined(separator: " / "))")
+    PriceLog.write("shown\(fromGamepad ? " (gamepad)" : "") after \(milliseconds(since: started)) ms, rows \(model.rows.count), price \(model.price ?? "-"), status \(model.status ?? "-")\(model.listNote.map { ", \($0)" } ?? "")\(model.rows.isEmpty ? "" : ", listings " + model.rows.map(\.left).joined(separator: " / "))")
   }
 
   private func milliseconds(since date: Date) -> Int { Int(-date.timeIntervalSinceNow * 1000) }
@@ -965,32 +1882,71 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
     panel.isMovableByWindowBackground = true
     panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
     panel.delegate = self
-    panel.onCancel = { [weak self] in self?.hide() }
+    panel.onCancel = { [weak self] in
+      guard let self else { return }
+      let shouldActivate = GamepadFocusReturnPolicy.shouldActivateGame(
+        appIsActive: NSApp.isActive,
+        panelIsKey: self.panel.isKeyWindow,
+        gameIsFrontmost: isGame(NSWorkspace.shared.frontmostApplication)
+      ) && (self.gamepadEdit.isEditing || self.panelFromGamepad)
+      self.hide()
+      if shouldActivate { self.activateGame(keepPanelVisible: false) }
+    }
     hosting = PriceHostingView(rootView: PriceView(
       model: model,
-      close: { [weak self] in self?.hide() },
+      close: { [weak self] in
+        guard let self else { return }
+        let shouldActivate = GamepadFocusReturnPolicy.shouldActivateGame(
+          appIsActive: NSApp.isActive,
+          panelIsKey: self.panel.isKeyWindow,
+          gameIsFrontmost: isGame(NSWorkspace.shared.frontmostApplication)
+        ) && (self.gamepadEdit.isEditing || self.panelFromGamepad)
+        self.hide()
+        if shouldActivate { self.activateGame(keepPanelVisible: false) }
+      },
       layout: { [weak self] in DispatchQueue.main.async { self?.fitPanel() } },
       releaseFocus: { [weak self] in DispatchQueue.main.async { self?.releaseFocus() } }))
     panel.contentView = hosting
   }
 
-  private func present(at mouse: NSPoint) {
-    anchor = NSPoint(x: mouse.x + 24, y: mouse.y + 40)
+  private func present(at mouse: NSPoint? = nil, fromGamepad: Bool = false) {
+    panelFromGamepad = fromGamepad
+    model.openedFromGamepad = fromGamepad
+    if let mouse, !fromGamepad {
+      anchor = NSPoint(x: mouse.x + 24, y: mouse.y + 40)
+    }
     hosting.layoutSubtreeIfNeeded()
     fitPanel(place: true)
-    panel.orderFrontRegardless()
+    if GamepadPanelFocusPolicy.shouldGrabFocusOnPresent(fromGamepad: fromGamepad, gamepadModeEnabled: launchOptions.gamepadModeEnabled) {
+      grabGamepadPanelFocus()
+    } else {
+      panel.orderFrontRegardless()
+    }
     updateEscape()
     scheduleHide()
+  }
+
+  private func gameScreen() -> NSScreen? {
+    NSScreen.main ?? panel.screen ?? NSScreen.screens.first
   }
 
   private func fitPanel(place: Bool = false) {
     let size = hosting.fittingSize
     guard size.width > 0, size.height > 0 else { return }
+    if place, panelFromGamepad {
+      let screen = gameScreen() ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first
+      if let area = screen?.visibleFrame {
+        let frame = GamepadPanelLayout.frame(for: size, in: area)
+        anchor = NSPoint(x: frame.minX, y: frame.maxY)
+        panel.setFrame(frame, display: true)
+        return
+      }
+    }
     let top = place ? anchor : NSPoint(x: panel.frame.minX, y: panel.frame.maxY)
     var frame = NSRect(x: top.x, y: top.y - size.height, width: size.width, height: size.height)
-    let screen = NSScreen.screens.first { NSMouseInRect(anchor, $0.frame, false) } ?? panel.screen ?? NSScreen.main
+    let screen = (panelFromGamepad ? (gameScreen() ?? panel.screen) : NSScreen.screens.first { NSMouseInRect(anchor, $0.frame, false) }) ?? panel.screen ?? NSScreen.main
     if let area = screen?.visibleFrame {
-      if place, frame.maxX > area.maxX { frame.origin.x = anchor.x - 48 - size.width }
+      if place, !panelFromGamepad, frame.maxX > area.maxX { frame.origin.x = anchor.x - 48 - size.width }
       frame.origin.x = min(max(frame.minX, area.minX + 8), area.maxX - size.width - 8)
       frame.origin.y = min(max(frame.minY, area.minY + 8), area.maxY - size.height - 8)
     }
@@ -1020,9 +1976,9 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   /// Gives keyboard focus back to the game and leaves the panel on screen.
   private func releaseFocus() {
+    panel.wantsKey = false
     guard panel.isKeyWindow else { return }
     panel.makeFirstResponder(nil)
-    panel.wantsKey = false
     // A non-activating panel only lets go of focus when it is ordered out.
     panel.orderOut(nil)
     panel.orderFrontRegardless()
@@ -1037,14 +1993,24 @@ final class PriceCheckController: NSObject, NSApplicationDelegate, NSWindowDeleg
 
   func hide() {
     hideTimer?.invalidate()
+    stopGamepadHoldTimer()
+    resetGamepadEditMode()
     panel.orderOut(nil)
     panel.wantsKey = false
+    panelFromGamepad = false
+    gamepadWantsAdvanced = false
     model.reset()
-    updateEscape()
+    syncFrontmostState(reason: "hide")
+    let front = NSWorkspace.shared.frontmostApplication
+    PriceLog.write("hide: front=\(front?.bundleIdentifier ?? "-") inGame=\(isGame(front)) appActive=\(NSApp.isActive) clipboardTimer=\(clipboardTimer != nil)")
   }
 
   func windowDidBecomeKey(_ notification: Notification) { updateEscape() }
-  func windowDidResignKey(_ notification: Notification) { panel.wantsKey = false; updateEscape() }
+  func windowDidResignKey(_ notification: Notification) {
+    panel.wantsKey = false
+    exitGamepadEditMode(returnToGame: false)
+    updateEscape()
+  }
 
   // MARK: Demo
 

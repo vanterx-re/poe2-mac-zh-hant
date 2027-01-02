@@ -12,11 +12,11 @@ struct PoE2LauncherApp: App {
   var body: some Scene {
     WindowGroup {
       ContentView()
-        .frame(minWidth: 480, idealWidth: 520, minHeight: 800, idealHeight: 860)
+        .frame(minWidth: 480, idealWidth: 520, minHeight: 840, idealHeight: 900)
     }
     .windowStyle(.titleBar)
     .windowResizability(.contentSize)
-    .defaultSize(width: 520, height: 860)
+    .defaultSize(width: 520, height: 900)
     .commands {
       CommandGroup(replacing: .newItem) {}
     }
@@ -553,7 +553,7 @@ struct ContentView: View {
           ChineseInputControls()
         }
         if PriceCheckHelper.shared.isAvailable {
-          PriceCheckControls()
+          PriceCheckControls(game: model.game)
         }
         ControllerSupportControls(model: model)
         statusRow

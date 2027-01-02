@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 struct ItemName: Decodable, Hashable {
@@ -1632,5 +1633,531 @@ struct CopyHold {
     fired = false
     repeats = 0
     return false
+  }
+}
+
+/// CLI options controlling runtime features of PoE2 查價.app.
+/// When launched from the launcher, `--gamepad-mode` or `--no-gamepad` is passed explicitly.
+/// When launched directly without either flag, gamepad mode defaults to enabled.
+struct PriceCheckLaunchOptions: Equatable {
+  let fromLauncher: Bool
+  let gamepadModeEnabled: Bool
+
+  static func parse(arguments: [String]) -> PriceCheckLaunchOptions {
+    let fromLauncher = arguments.contains("--from-launcher")
+    var gamepadMode = true
+    for arg in arguments {
+      if arg == "--gamepad-mode" {
+        gamepadMode = true
+      } else if arg == "--no-gamepad" {
+        gamepadMode = false
+      }
+    }
+    return PriceCheckLaunchOptions(fromLauncher: fromLauncher, gamepadModeEnabled: gamepadMode)
+  }
+}
+
+/// Pure focus policy for deciding whether presenting the popup should immediately grab focus.
+enum GamepadPanelFocusPolicy {
+  static func shouldGrabFocusOnPresent(fromGamepad: Bool, gamepadModeEnabled: Bool) -> Bool {
+    fromGamepad && gamepadModeEnabled
+  }
+}
+
+/// Pure policy deciding whether returning/hiding the panel needs to actively hand focus back to PoE 2.
+/// Avoids redundant cooperative activation calls when PoE 2 is already the active frontmost app.
+enum GamepadFocusReturnPolicy {
+  static func shouldActivateGame(
+    appIsActive: Bool,
+    panelIsKey: Bool,
+    gameIsFrontmost: Bool
+  ) -> Bool {
+    appIsActive || panelIsKey || !gameIsFrontmost
+  }
+}
+
+/// Pure policy deciding whether the dedicated L3 hold timer must run to poll stage 1 / stage 2.
+enum GamepadHoldTimerPolicy {
+  static func needsHoldTimer(
+    gamepadModeEnabled: Bool,
+    inGame: Bool,
+    hasGamepadPanelFocus: Bool,
+    clipboardTimerActive: Bool,
+    isHolding: Bool,
+    hasFiredAdvanced: Bool
+  ) -> Bool {
+    guard gamepadModeEnabled, isHolding, !hasFiredAdvanced else { return false }
+    if hasGamepadPanelFocus { return true }
+    return inGame && !clipboardTimerActive
+  }
+}
+
+/// Stage transitions emitted by `GamepadHold`.
+enum GamepadHoldEvent: Equatable {
+  case none
+  case triggerPriceCheck
+  case openAdvanced
+}
+
+/// Tracks a two-stage long press of gamepad L3:
+/// - Stage 1 (`duration`, default 0.35s): triggers price check once.
+/// - Stage 2 (`advancedDuration`, default 0.95s): if still held continuously, opens advanced mode once.
+/// Requires a full release before either stage can re-arm.
+struct GamepadHold {
+  static let defaultDuration: TimeInterval = 0.35
+  static let defaultAdvancedDuration: TimeInterval = 0.95
+
+  let duration: TimeInterval
+  let advancedDuration: TimeInterval
+  private var pressedAt: Date?
+  private var fired = false
+  private var advancedFired = false
+  private var waitingForRelease = false
+
+  init(duration: TimeInterval = Self.defaultDuration,
+       advancedDuration: TimeInterval = Self.defaultAdvancedDuration) {
+    self.duration = duration
+    self.advancedDuration = max(duration, advancedDuration)
+  }
+
+  var isHolding: Bool { pressedAt != nil }
+  var hasFired: Bool { fired }
+  var hasFiredAdvanced: Bool { advancedFired }
+
+  /// Resets hold tracking when entering or leaving the game.
+  /// If L3 is already held, requires releasing it first before a new hold can start.
+  mutating func reset(currentlyPressed: Bool = false) {
+    pressedAt = nil
+    fired = false
+    advancedFired = false
+    waitingForRelease = currentlyPressed
+  }
+
+  /// Updates the hold state with current L3 button state and whether PoE 2 is frontmost.
+  /// Returns `.triggerPriceCheck` once at `duration`, then `.openAdvanced` once at `advancedDuration`.
+  /// Once stage 1 has fired, `canCompleteStage2` allows stage 2 to complete even if the
+  /// gamepad-opened price panel immediately took focus from PoE 2, while stage 1 itself
+  /// only arms and fires when `active` (PoE 2 frontmost) is true.
+  mutating func updateEvent(
+    pressed: Bool,
+    active: Bool = true,
+    canCompleteStage2: Bool? = nil,
+    now: Date
+  ) -> GamepadHoldEvent {
+    guard pressed else {
+      pressedAt = nil
+      fired = false
+      advancedFired = false
+      waitingForRelease = false
+      return .none
+    }
+    let stageAllowed = fired ? (canCompleteStage2 ?? active) : active
+    guard stageAllowed else {
+      pressedAt = nil
+      fired = false
+      advancedFired = false
+      waitingForRelease = true
+      return .none
+    }
+    if waitingForRelease || advancedFired { return .none }
+    guard let start = pressedAt else {
+      pressedAt = now
+      return .none
+    }
+    if now < start {
+      pressedAt = now
+      return .none
+    }
+    let elapsed = now.timeIntervalSince(start) + 1e-6
+    if !fired {
+      guard elapsed >= duration else { return .none }
+      fired = true
+      return .triggerPriceCheck
+    }
+    guard elapsed >= advancedDuration else { return .none }
+    advancedFired = true
+    return .openAdvanced
+  }
+
+  /// Updates the hold state and returns true only on the stage-1 trigger transition.
+  mutating func update(pressed: Bool, active: Bool = true, now: Date) -> Bool {
+    updateEvent(pressed: pressed, active: active, now: now) == .triggerPriceCheck
+  }
+}
+
+/// Computes a fixed upper-right / right-of-center frame for gamepad-triggered popups
+/// so the panel does not follow an idle mouse cursor sitting in a screen corner.
+enum GamepadPanelLayout {
+  static func frame(for size: CGSize, in visibleFrame: CGRect) -> CGRect {
+    let inset: CGFloat = 8
+    let rightMargin = max(28, min(96, visibleFrame.width * 0.05))
+    let topMargin = max(48, min(140, visibleFrame.height * 0.12))
+    let rawX = visibleFrame.maxX - size.width - rightMargin
+    let rawY = visibleFrame.maxY - topMargin - size.height
+    let maxX = max(visibleFrame.minX + inset, visibleFrame.maxX - size.width - inset)
+    let maxY = max(visibleFrame.minY + inset, visibleFrame.maxY - size.height - inset)
+    let x = min(max(rawX, visibleFrame.minX + inset), maxX)
+    let y = min(max(rawY, visibleFrame.minY + inset), maxY)
+    return CGRect(x: x, y: y, width: size.width, height: size.height)
+  }
+}
+
+/// Evaluates whether the process can synthesize Control+C for PoE 2 via CGEvent.
+/// On macOS 27.3+, per-target Accessibility (`kAXTrustedCheckOptionTargetBundleIdentifier`)
+/// authorizes `com.GGG.PathOfExile2` even when global `CGPreflightPostEventAccess()` is false.
+/// On older macOS, both `AXIsProcessTrusted()` and `CGPreflightPostEventAccess()` must be true.
+struct GamepadEventPermission: Equatable {
+  let axTrusted: Bool
+  let postEventAllowed: Bool
+  let targetTrusted: Bool?
+
+  init(axTrusted: Bool, postEventAllowed: Bool, targetTrusted: Bool? = nil) {
+    self.axTrusted = axTrusted
+    self.postEventAllowed = postEventAllowed
+    self.targetTrusted = targetTrusted
+  }
+
+  var canPostEvents: Bool {
+    if let targetTrusted {
+      return targetTrusted || postEventAllowed
+    }
+    return axTrusted && postEventAllowed
+  }
+
+  var likelyStaleEntry: Bool {
+    axTrusted && !canPostEvents
+  }
+}
+
+/// Delivery methods for synthetic Control+C events.
+/// Under macOS 27.3 per-target Accessibility (`postEventAllowed == false`), WindowServer's
+/// EventQuarantine rejects posts at `.cghidEventTap`, so `.sessionTap` and `.processPid`
+/// are attempted instead.
+enum GamepadEventDelivery: String, Equatable {
+  case sessionTap
+  case processPid
+  case hidTap
+
+  static func plan(for permission: GamepadEventPermission) -> [GamepadEventDelivery] {
+    if permission.postEventAllowed {
+      return [.sessionTap, .processPid, .hidTap]
+    }
+    return [.sessionTap, .processPid]
+  }
+}
+
+/// Vertical direction classified from the right thumbstick Y axis (+1 up, -1 down).
+enum GamepadStickDirection: Equatable {
+  case neutral
+  case up
+  case down
+}
+
+/// Actions emitted by `GamepadAdvancedEditor` for the controller layer to execute.
+enum GamepadAdvancedAction: Equatable {
+  case none
+  case queueEnterOnLoad
+  case entered(index: Int)
+  case moved(index: Int)
+  case toggleSelected(index: Int)
+  case adjustSlack(Int)
+  case cycleSlack
+  case search
+  case returnToGame
+  case closePanel
+}
+
+/// Pure state machine for Option 1 gamepad Advanced editing:
+/// - R-side (Right Thumbstick Up/Down or R3) enters edit mode on demand, even from the
+///   compact non-advanced panel (automatically opening Advanced when conditions exist).
+/// - While editing: Right Stick navigates rows `0..<conditionCount` plus the bottom search
+///   button at index `conditionCount`, A toggles a condition or triggers search on the bottom
+///   button, RB/X run custom search immediately, RT cycles allowed missing modifiers
+///   (`0...maxSlack`), Y tightens allowed missing modifiers (`-1`), B closes panel.
+/// - L-side (Left Thumbstick or D-Pad) exits edit mode immediately to return focus to PoE 2.
+struct GamepadAdvancedEditor: Equatable {
+  static let stickDeadzone: Double = 0.45
+  static let repeatInterval: TimeInterval = 0.18
+  static let triggerPressThreshold: Double = 0.5
+  static let triggerReleaseThreshold: Double = 0.35
+
+  let deadzone: Double
+  let repeatInterval: TimeInterval
+
+  private(set) var isEditing = false
+  private(set) var wantsEditAfterLoad = false
+  private(set) var focusedIndex = 0
+  private(set) var heldDirection: GamepadStickDirection = .neutral
+  private var lastStepAt: Date?
+  private var rightTriggerPressed = false
+
+  init(deadzone: Double = Self.stickDeadzone, repeatInterval: TimeInterval = Self.repeatInterval) {
+    self.deadzone = deadzone
+    self.repeatInterval = repeatInterval
+  }
+
+  /// Returns true when R-side input may grab focus and enter gamepad edit mode
+  /// (regardless of whether Advanced is already open or still collapsed).
+  static func canActivate(
+    panelVisible: Bool,
+    needsAccessibility: Bool,
+    conditionCount: Int,
+    appOrGameFocused: Bool
+  ) -> Bool {
+    panelVisible && !needsAccessibility && conditionCount > 0 && appOrGameFocused
+  }
+
+  /// Maximum allowed missing modifiers matching `TradeQuery.custom`'s non-pinned stat conditions.
+  static func maxSlack(for conditions: [TradeQuery.Condition], isUnique: Bool = false) -> Int {
+    guard !isUnique else { return 0 }
+    let looseCount = conditions.filter { $0.selected && !$0.pinned && $0.stat != nil }.count
+    return max(0, looseCount - 1)
+  }
+
+  /// Clamps a slack count into `0...maxSlack`.
+  static func clampSlack(_ slack: Int, for conditions: [TradeQuery.Condition], isUnique: Bool = false) -> Int {
+    let upper = maxSlack(for: conditions, isUnique: isUnique)
+    return min(max(0, slack), upper)
+  }
+
+  /// Cycles slack cleanly across `0 -> 1 -> ... -> maxSlack -> 0`.
+  static func nextCycledSlack(_ current: Int, maxSlack: Int) -> Int {
+    guard maxSlack > 0 else { return 0 }
+    return current >= maxSlack ? 0 : max(0, current) + 1
+  }
+
+  /// Returns true when `focusedIndex` points at the bottom search button (`conditionCount`).
+  func isSearchButtonFocused(conditionCount: Int) -> Bool {
+    conditionCount > 0 && focusedIndex == conditionCount
+  }
+
+  func verticalDirection(y: Double) -> GamepadStickDirection {
+    if y >= deadzone { return .up }
+    if y <= -deadzone { return .down }
+    return .neutral
+  }
+
+  func isLeftStickDeflected(x: Double, y: Double) -> Bool {
+    hypot(x, y) >= deadzone
+  }
+
+  /// Keeps `focusedIndex` valid across `0...count` (conditions + bottom search button); resets if empty.
+  mutating func syncConditionCount(_ count: Int) {
+    guard count > 0 else {
+      reset()
+      return
+    }
+    focusedIndex = min(max(0, focusedIndex), count)
+  }
+
+  /// Exits edit mode while preserving `focusedIndex` for re-entry on the same item.
+  mutating func exitEditMode() {
+    isEditing = false
+    wantsEditAfterLoad = false
+    heldDirection = .neutral
+    lastStepAt = nil
+    rightTriggerPressed = false
+  }
+
+  /// Full cleanup when hiding, resetting, or closing Advanced.
+  mutating func reset() {
+    isEditing = false
+    wantsEditAfterLoad = false
+    focusedIndex = 0
+    heldDirection = .neutral
+    lastStepAt = nil
+    rightTriggerPressed = false
+  }
+
+  /// Pressing R3 enters edit mode at the current valid row without stepping,
+  /// or queues entry if a lookup is still loading.
+  mutating func pressR3(
+    eligible: Bool,
+    conditionCount: Int,
+    loading: Bool = false,
+    rightTriggerCurrentlyPressed: Bool = false
+  ) -> GamepadAdvancedAction {
+    guard eligible, !isEditing else { return .none }
+    if conditionCount == 0 {
+      guard loading else { return .none }
+      if wantsEditAfterLoad { return .none }
+      wantsEditAfterLoad = true
+      return .queueEnterOnLoad
+    }
+    isEditing = true
+    wantsEditAfterLoad = false
+    focusedIndex = min(max(0, focusedIndex), conditionCount)
+    heldDirection = .neutral
+    lastStepAt = nil
+    rightTriggerPressed = rightTriggerCurrentlyPressed
+    return .entered(index: focusedIndex)
+  }
+
+  /// Enters edit mode immediately at the current valid row (e.g. when Advanced
+  /// opens while the panel already holds gamepad focus via L3 sustained hold).
+  mutating func enterImmediate(
+    conditionCount: Int,
+    rightTriggerCurrentlyPressed: Bool = false
+  ) -> GamepadAdvancedAction {
+    guard conditionCount > 0, !isEditing else { return .none }
+    isEditing = true
+    wantsEditAfterLoad = false
+    focusedIndex = min(max(0, focusedIndex), conditionCount)
+    heldDirection = .neutral
+    lastStepAt = nil
+    rightTriggerPressed = rightTriggerCurrentlyPressed
+    return .entered(index: focusedIndex)
+  }
+
+  /// Processes Right Thumbstick Y updates (both value changes and repeat timer ticks).
+  mutating func updateRightStick(
+    y: Double,
+    eligible: Bool,
+    conditionCount: Int,
+    loading: Bool = false,
+    now: Date,
+    rightTriggerCurrentlyPressed: Bool = false
+  ) -> GamepadAdvancedAction {
+    let dir = verticalDirection(y: y)
+    guard eligible else {
+      if isEditing { exitEditMode() }
+      return .none
+    }
+    if conditionCount == 0 {
+      if isEditing { exitEditMode() }
+      guard loading, dir != .neutral else { return .none }
+      if wantsEditAfterLoad { return .none }
+      wantsEditAfterLoad = true
+      return .queueEnterOnLoad
+    }
+    focusedIndex = min(max(0, focusedIndex), conditionCount)
+    guard dir != .neutral else {
+      heldDirection = .neutral
+      lastStepAt = nil
+      return .none
+    }
+    if !isEditing {
+      isEditing = true
+      wantsEditAfterLoad = false
+      rightTriggerPressed = rightTriggerCurrentlyPressed
+      applyStep(dir, conditionCount: conditionCount)
+      heldDirection = dir
+      lastStepAt = now
+      return .entered(index: focusedIndex)
+    }
+    if dir != heldDirection {
+      let previous = focusedIndex
+      applyStep(dir, conditionCount: conditionCount)
+      heldDirection = dir
+      lastStepAt = now
+      return focusedIndex != previous ? .moved(index: focusedIndex) : .none
+    }
+    guard let last = lastStepAt else {
+      lastStepAt = now
+      return .none
+    }
+    if now < last {
+      lastStepAt = now
+      return .none
+    }
+    guard now.timeIntervalSince(last) + 1e-6 >= repeatInterval else { return .none }
+    let previous = focusedIndex
+    applyStep(dir, conditionCount: conditionCount)
+    lastStepAt = now
+    return focusedIndex != previous ? .moved(index: focusedIndex) : .none
+  }
+
+  /// Completes a queued R-side edit request once a lookup finishes.
+  /// Cleanly drops the request if the item has no conditions or is no longer eligible.
+  mutating func completePendingEnter(
+    eligible: Bool,
+    conditionCount: Int,
+    rightTriggerCurrentlyPressed: Bool = false
+  ) -> GamepadAdvancedAction {
+    guard wantsEditAfterLoad else { return .none }
+    wantsEditAfterLoad = false
+    guard eligible, conditionCount > 0, !isEditing else { return .none }
+    isEditing = true
+    focusedIndex = min(max(0, focusedIndex), conditionCount)
+    heldDirection = .neutral
+    lastStepAt = nil
+    rightTriggerPressed = rightTriggerCurrentlyPressed
+    return .entered(index: focusedIndex)
+  }
+
+  private mutating func applyStep(_ dir: GamepadStickDirection, conditionCount: Int) {
+    guard conditionCount > 0 else { focusedIndex = 0; return }
+    switch dir {
+    case .up:
+      focusedIndex = max(0, focusedIndex - 1)
+    case .down:
+      focusedIndex = min(conditionCount, focusedIndex + 1)
+    case .neutral:
+      break
+    }
+  }
+
+  mutating func pressA(conditionCount: Int) -> GamepadAdvancedAction {
+    guard isEditing, conditionCount > 0 else { return .none }
+    focusedIndex = min(max(0, focusedIndex), conditionCount)
+    if focusedIndex == conditionCount {
+      return .search
+    }
+    return .toggleSelected(index: focusedIndex)
+  }
+
+  mutating func pressRB() -> GamepadAdvancedAction {
+    guard isEditing else { return .none }
+    return .search
+  }
+
+  mutating func pressY() -> GamepadAdvancedAction {
+    guard isEditing else { return .none }
+    return .adjustSlack(-1)
+  }
+
+  mutating func updateRightTrigger(value: Double, pressed: Bool) -> GamepadAdvancedAction {
+    guard isEditing else {
+      rightTriggerPressed = false
+      return .none
+    }
+    if !rightTriggerPressed {
+      if pressed || value >= Self.triggerPressThreshold {
+        rightTriggerPressed = true
+        return .cycleSlack
+      }
+    } else if !pressed && value < Self.triggerReleaseThreshold {
+      rightTriggerPressed = false
+    }
+    return .none
+  }
+
+  mutating func pressX() -> GamepadAdvancedAction {
+    guard isEditing else { return .none }
+    return .search
+  }
+
+  mutating func pressB() -> GamepadAdvancedAction {
+    guard isEditing else { return .none }
+    reset()
+    return .closePanel
+  }
+
+  mutating func updateLeftStick(x: Double, y: Double, panelFocused: Bool = false) -> GamepadAdvancedAction {
+    guard (isEditing || panelFocused), isLeftStickDeflected(x: x, y: y) else { return .none }
+    if isEditing { exitEditMode() }
+    return .returnToGame
+  }
+
+  mutating func pressDPad(
+    up: Bool = false,
+    down: Bool = false,
+    left: Bool = false,
+    right: Bool = false,
+    panelFocused: Bool = false
+  ) -> GamepadAdvancedAction {
+    guard (isEditing || panelFocused), up || down || left || right else { return .none }
+    if isEditing { exitEditMode() }
+    return .returnToGame
   }
 }

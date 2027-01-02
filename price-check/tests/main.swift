@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 // Usage: tests <names.json> [--live]
@@ -622,6 +623,472 @@ check("other key release ignored when C is seen", hold.update(KeySample(control:
 check("visible C release ends the hold", !hold.update(KeySample(control: true, c: false), now: t0 + 6) && !hold.isActive)
 _ = hold.isRepeat("a", keys: hidden, now: t0 + 7)
 check("releasing Control ends the hold", !hold.update(KeySample(control: false, c: false, releases: 4), now: t0 + 9) && !hold.isActive)
+
+// MARK: Gamepad L3 long press
+
+var pad = GamepadHold()
+check("gamepad default hold duration is 0.35s", pad.duration == 0.35)
+check("gamepad initial press does not fire immediately", !pad.update(pressed: true, active: true, now: t0) && pad.isHolding)
+check("gamepad hold below 0.35s does not fire", !pad.update(pressed: true, active: true, now: t0 + 0.34))
+check("gamepad short release cancels hold", !pad.update(pressed: false, active: true, now: t0 + 0.345) && !pad.isHolding)
+check("gamepad short taps do not accumulate", !pad.update(pressed: true, active: true, now: t0 + 0.40)
+  && !pad.update(pressed: true, active: true, now: t0 + 0.60))
+check("gamepad fires once at 0.35s", pad.update(pressed: true, active: true, now: t0 + 0.75) && pad.hasFired)
+check("gamepad does not repeat while still held", !pad.update(pressed: true, active: true, now: t0 + 0.80)
+  && !pad.update(pressed: true, active: true, now: t0 + 1.50)
+  && !pad.update(pressed: true, active: true, now: t0 + 3.00))
+check("gamepad release resets after firing", !pad.update(pressed: false, active: true, now: t0 + 3.10) && !pad.hasFired && !pad.isHolding)
+check("gamepad re-arms and fires again on next hold", !pad.update(pressed: true, active: true, now: t0 + 3.20)
+  && !pad.update(pressed: true, active: true, now: t0 + 3.54)
+  && pad.update(pressed: true, active: true, now: t0 + 3.55))
+
+// Inactive / focus switching edge cases
+var padInactive = GamepadHold()
+check("gamepad press while game inactive never fires", !padInactive.update(pressed: true, active: false, now: t0)
+  && !padInactive.update(pressed: true, active: false, now: t0 + 1.0))
+check("gamepad held across app activation requires release first", !padInactive.update(pressed: true, active: true, now: t0 + 1.1)
+  && !padInactive.update(pressed: true, active: true, now: t0 + 2.0))
+check("gamepad works after releasing held button", !padInactive.update(pressed: false, active: true, now: t0 + 2.1)
+  && !padInactive.update(pressed: true, active: true, now: t0 + 2.2)
+  && padInactive.update(pressed: true, active: true, now: t0 + 2.55))
+
+// Losing focus mid-hold or after firing
+var padBlur = GamepadHold()
+_ = padBlur.update(pressed: true, active: true, now: t0)
+_ = padBlur.update(pressed: true, active: true, now: t0 + 0.20)
+check("losing game focus mid-hold cancels and blocks until release", !padBlur.update(pressed: true, active: false, now: t0 + 0.25)
+  && !padBlur.update(pressed: true, active: true, now: t0 + 0.30)
+  && !padBlur.update(pressed: true, active: true, now: t0 + 1.00))
+_ = padBlur.update(pressed: false, active: true, now: t0 + 1.10)
+_ = padBlur.update(pressed: true, active: true, now: t0 + 1.20)
+check("focus flap after firing does not re-trigger while held", padBlur.update(pressed: true, active: true, now: t0 + 1.55)
+  && !padBlur.update(pressed: true, active: false, now: t0 + 1.60)
+  && !padBlur.update(pressed: true, active: true, now: t0 + 1.70)
+  && !padBlur.update(pressed: true, active: true, now: t0 + 2.50))
+
+// Reset and clock skew edge cases
+var padReset = GamepadHold()
+padReset.reset(currentlyPressed: true)
+check("reset while pressed waits for release", !padReset.update(pressed: true, active: true, now: t0)
+  && !padReset.update(pressed: true, active: true, now: t0 + 1.0))
+padReset.reset(currentlyPressed: false)
+check("reset while released arms immediately", !padReset.update(pressed: true, active: true, now: t0 + 2.0)
+  && padReset.update(pressed: true, active: true, now: t0 + 2.35))
+
+var padClock = GamepadHold()
+_ = padClock.update(pressed: true, active: true, now: t0 + 10.0)
+check("backward clock adjustment re-anchors cleanly", !padClock.update(pressed: true, active: true, now: t0 + 5.0)
+  && !padClock.update(pressed: true, active: true, now: t0 + 5.34)
+  && padClock.update(pressed: true, active: true, now: t0 + 5.35))
+
+// Two-stage L3 hold: 0.35s triggers price check, continuing to 0.95s opens advanced mode
+var padStage = GamepadHold()
+check("gamepad default advanced hold duration is 0.95s", padStage.advancedDuration == 0.95)
+check("two-stage hold emits triggerPriceCheck at 0.35s",
+  padStage.updateEvent(pressed: true, active: true, now: t0) == .none
+  && padStage.updateEvent(pressed: true, active: true, now: t0 + 0.35) == .triggerPriceCheck
+  && padStage.hasFired && !padStage.hasFiredAdvanced)
+check("two-stage hold does not open advanced before 0.95s",
+  padStage.updateEvent(pressed: true, active: true, now: t0 + 0.94) == .none
+  && !padStage.hasFiredAdvanced)
+check("two-stage hold emits openAdvanced once at 0.95s",
+  padStage.updateEvent(pressed: true, active: true, now: t0 + 0.95) == .openAdvanced
+  && padStage.hasFiredAdvanced)
+check("two-stage hold does not repeat either stage while still held",
+  padStage.updateEvent(pressed: true, active: true, now: t0 + 1.00) == .none
+  && padStage.updateEvent(pressed: true, active: true, now: t0 + 2.50) == .none)
+check("two-stage hold resets cleanly on release and re-arms both stages",
+  padStage.updateEvent(pressed: false, active: true, now: t0 + 2.60) == .none
+  && !padStage.hasFired && !padStage.hasFiredAdvanced
+  && padStage.updateEvent(pressed: true, active: true, now: t0 + 3.00) == .none
+  && padStage.updateEvent(pressed: true, active: true, now: t0 + 3.35) == .triggerPriceCheck
+  && padStage.updateEvent(pressed: true, active: true, now: t0 + 3.95) == .openAdvanced)
+
+// Releasing between stage 1 and stage 2 cancels stage 2
+var padMidRelease = GamepadHold()
+_ = padMidRelease.updateEvent(pressed: true, active: true, now: t0)
+check("releasing between 0.35s and 0.95s never triggers openAdvanced",
+  padMidRelease.updateEvent(pressed: true, active: true, now: t0 + 0.35) == .triggerPriceCheck
+  && padMidRelease.updateEvent(pressed: false, active: true, now: t0 + 0.60) == .none
+  && !padMidRelease.hasFiredAdvanced)
+
+// Losing focus between stage 1 and stage 2 cancels stage 2 until release
+var padMidBlur = GamepadHold()
+_ = padMidBlur.updateEvent(pressed: true, active: true, now: t0)
+check("losing focus between stage 1 and stage 2 cancels advanced until release",
+  padMidBlur.updateEvent(pressed: true, active: true, now: t0 + 0.35) == .triggerPriceCheck
+  && padMidBlur.updateEvent(pressed: true, active: false, now: t0 + 0.50) == .none
+  && padMidBlur.updateEvent(pressed: true, active: true, now: t0 + 1.20) == .none
+  && !padMidBlur.hasFiredAdvanced)
+
+// Delayed tick jumping past both thresholds still emits stage 1 then stage 2 in order
+var padJump = GamepadHold()
+_ = padJump.updateEvent(pressed: true, active: true, now: t0)
+check("delayed tick past 0.95s emits triggerPriceCheck then openAdvanced on next tick",
+  padJump.updateEvent(pressed: true, active: true, now: t0 + 1.10) == .triggerPriceCheck
+  && padJump.updateEvent(pressed: true, active: true, now: t0 + 1.13) == .openAdvanced
+  && padJump.updateEvent(pressed: true, active: true, now: t0 + 1.20) == .none)
+
+// Immediate focus-grab: stage 2 completes while panel owns focus, but new stage 1 never starts while panel owns focus
+var padPanelFocus = GamepadHold()
+check("stage 2 L3 hold completes cleanly after gamepad panel grabs focus at ~0.40s",
+  padPanelFocus.updateEvent(pressed: true, active: true, canCompleteStage2: true, now: t0) == .none
+  && padPanelFocus.updateEvent(pressed: true, active: true, canCompleteStage2: true, now: t0 + 0.35) == .triggerPriceCheck
+  && padPanelFocus.updateEvent(pressed: true, active: false, canCompleteStage2: true, now: t0 + 0.45) == .none
+  && padPanelFocus.updateEvent(pressed: true, active: false, canCompleteStage2: true, now: t0 + 0.95) == .openAdvanced
+  && padPanelFocus.hasFiredAdvanced)
+check("releasing and re-pressing L3 while panel (not PoE 2) is frontmost never fires stage 1",
+  padPanelFocus.updateEvent(pressed: false, active: false, canCompleteStage2: true, now: t0 + 1.10) == .none
+  && padPanelFocus.updateEvent(pressed: true, active: false, canCompleteStage2: true, now: t0 + 1.20) == .none
+  && padPanelFocus.updateEvent(pressed: true, active: false, canCompleteStage2: true, now: t0 + 1.60) == .none
+  && padPanelFocus.updateEvent(pressed: true, active: false, canCompleteStage2: true, now: t0 + 2.30) == .none
+  && !padPanelFocus.hasFired)
+
+var padPanelSwitchAway = GamepadHold()
+_ = padPanelSwitchAway.updateEvent(pressed: true, active: true, canCompleteStage2: true, now: t0)
+check("switching to an unrelated app cancels stage 2 even with canCompleteStage2 support",
+  padPanelSwitchAway.updateEvent(pressed: true, active: true, canCompleteStage2: true, now: t0 + 0.35) == .triggerPriceCheck
+  && padPanelSwitchAway.updateEvent(pressed: true, active: false, canCompleteStage2: false, now: t0 + 0.50) == .none
+  && padPanelSwitchAway.updateEvent(pressed: true, active: false, canCompleteStage2: true, now: t0 + 1.10) == .none
+  && !padPanelSwitchAway.hasFiredAdvanced)
+
+// CLI flag parsing & immediate focus-grab policy
+check("launch options default gamepad mode ON when launched directly without flags",
+  PriceCheckLaunchOptions.parse(arguments: ["PoE2PriceCheck"])
+  == PriceCheckLaunchOptions(fromLauncher: false, gamepadModeEnabled: true))
+check("launch options keep gamepad mode ON for --from-launcher without explicit override",
+  PriceCheckLaunchOptions.parse(arguments: ["PoE2PriceCheck", "--from-launcher"])
+  == PriceCheckLaunchOptions(fromLauncher: true, gamepadModeEnabled: true))
+check("launch options enable gamepad mode with --gamepad-mode",
+  PriceCheckLaunchOptions.parse(arguments: ["PoE2PriceCheck", "--from-launcher", "--gamepad-mode"])
+  == PriceCheckLaunchOptions(fromLauncher: true, gamepadModeEnabled: true))
+check("launch options disable gamepad mode with --no-gamepad",
+  PriceCheckLaunchOptions.parse(arguments: ["PoE2PriceCheck", "--from-launcher", "--no-gamepad"])
+  == PriceCheckLaunchOptions(fromLauncher: true, gamepadModeEnabled: false))
+check("launch options honor last explicit gamepad flag when both appear",
+  PriceCheckLaunchOptions.parse(arguments: ["PoE2PriceCheck", "--no-gamepad", "--gamepad-mode"]).gamepadModeEnabled
+  && !PriceCheckLaunchOptions.parse(arguments: ["PoE2PriceCheck", "--gamepad-mode", "--no-gamepad"]).gamepadModeEnabled)
+check("focus policy grabs focus immediately for gamepad opens only when gamepad mode is enabled",
+  GamepadPanelFocusPolicy.shouldGrabFocusOnPresent(fromGamepad: true, gamepadModeEnabled: true)
+  && !GamepadPanelFocusPolicy.shouldGrabFocusOnPresent(fromGamepad: false, gamepadModeEnabled: true)
+  && !GamepadPanelFocusPolicy.shouldGrabFocusOnPresent(fromGamepad: true, gamepadModeEnabled: false))
+
+// Focus return & L3 hold timer recovery policies (Left Stick -> B -> next L3 regression)
+check("focus return policy skips redundant activation when PoE 2 is already active frontmost",
+  !GamepadFocusReturnPolicy.shouldActivateGame(appIsActive: false, panelIsKey: false, gameIsFrontmost: true)
+  && GamepadFocusReturnPolicy.shouldActivateGame(appIsActive: true, panelIsKey: false, gameIsFrontmost: false)
+  && GamepadFocusReturnPolicy.shouldActivateGame(appIsActive: false, panelIsKey: true, gameIsFrontmost: true)
+  && GamepadFocusReturnPolicy.shouldActivateGame(appIsActive: false, panelIsKey: false, gameIsFrontmost: false))
+check("hold timer policy polls L3 whenever panel owns focus OR in-game clipboard timer is absent",
+  GamepadHoldTimerPolicy.needsHoldTimer(
+    gamepadModeEnabled: true, inGame: false, hasGamepadPanelFocus: true,
+    clipboardTimerActive: false, isHolding: true, hasFiredAdvanced: false)
+  && GamepadHoldTimerPolicy.needsHoldTimer(
+    gamepadModeEnabled: true, inGame: true, hasGamepadPanelFocus: false,
+    clipboardTimerActive: false, isHolding: true, hasFiredAdvanced: false)
+  && !GamepadHoldTimerPolicy.needsHoldTimer(
+    gamepadModeEnabled: true, inGame: true, hasGamepadPanelFocus: false,
+    clipboardTimerActive: true, isHolding: true, hasFiredAdvanced: false)
+  && !GamepadHoldTimerPolicy.needsHoldTimer(
+    gamepadModeEnabled: true, inGame: true, hasGamepadPanelFocus: false,
+    clipboardTimerActive: false, isHolding: false, hasFiredAdvanced: false)
+  && !GamepadHoldTimerPolicy.needsHoldTimer(
+    gamepadModeEnabled: false, inGame: true, hasGamepadPanelFocus: false,
+    clipboardTimerActive: false, isHolding: true, hasFiredAdvanced: false))
+
+// Gamepad fixed panel placement
+let mainScreen = CGRect(x: 0, y: 0, width: 1440, height: 900)
+let padFrame = GamepadPanelLayout.frame(for: CGSize(width: 350, height: 240), in: mainScreen)
+check("gamepad panel sits in fixed upper-right area inside screen",
+  mainScreen.contains(padFrame)
+  && padFrame.minX > mainScreen.midX
+  && padFrame.maxY > mainScreen.midY
+  && padFrame.maxX < mainScreen.maxX - 20)
+let offsetScreen = CGRect(x: -1920, y: 100, width: 1920, height: 1080)
+let offsetFrame = GamepadPanelLayout.frame(for: CGSize(width: 350, height: 300), in: offsetScreen)
+check("gamepad panel respects secondary monitor bounds",
+  offsetScreen.contains(offsetFrame) && offsetFrame.minX > offsetScreen.midX && offsetFrame.maxY > offsetScreen.midY)
+let tinyScreen = CGRect(x: 0, y: 0, width: 380, height: 260)
+let tinyFrame = GamepadPanelLayout.frame(for: CGSize(width: 350, height: 240), in: tinyScreen)
+check("gamepad panel clamps cleanly on small screens", tinyScreen.contains(tinyFrame))
+
+// Gamepad event posting permission evaluation
+check("permission allows posting on legacy macOS only when both AX and PostEvent are granted",
+  GamepadEventPermission(axTrusted: true, postEventAllowed: true).canPostEvents
+  && !GamepadEventPermission(axTrusted: true, postEventAllowed: true).likelyStaleEntry)
+check("permission flags stale Accessibility entry on legacy macOS when AX is true but PostEvent is denied",
+  !GamepadEventPermission(axTrusted: true, postEventAllowed: false).canPostEvents
+  && GamepadEventPermission(axTrusted: true, postEventAllowed: false).likelyStaleEntry)
+check("permission blocks when neither AX nor PostEvent is granted",
+  !GamepadEventPermission(axTrusted: false, postEventAllowed: false).canPostEvents
+  && !GamepadEventPermission(axTrusted: false, postEventAllowed: false).likelyStaleEntry)
+check("permission blocks on legacy macOS when AX is false even if PostEvent reports true",
+  !GamepadEventPermission(axTrusted: false, postEventAllowed: true).canPostEvents
+  && !GamepadEventPermission(axTrusted: false, postEventAllowed: true).likelyStaleEntry)
+check("permission allows macOS 27.3 per-target grant to PoE2 even when global PostEvent is false",
+  GamepadEventPermission(axTrusted: true, postEventAllowed: false, targetTrusted: true).canPostEvents
+  && !GamepadEventPermission(axTrusted: true, postEventAllowed: false, targetTrusted: true).likelyStaleEntry)
+check("permission flags stale entry on macOS 27.3 when AX is true but both targetTrusted and PostEvent are false",
+  !GamepadEventPermission(axTrusted: true, postEventAllowed: false, targetTrusted: false).canPostEvents
+  && GamepadEventPermission(axTrusted: true, postEventAllowed: false, targetTrusted: false).likelyStaleEntry)
+check("permission allows macOS 27.3 when global PostEvent is granted",
+  GamepadEventPermission(axTrusted: true, postEventAllowed: true, targetTrusted: true).canPostEvents)
+check("permission blocks macOS 27.3 when targetTrusted, AX and PostEvent are all false",
+  !GamepadEventPermission(axTrusted: false, postEventAllowed: false, targetTrusted: false).canPostEvents
+  && !GamepadEventPermission(axTrusted: false, postEventAllowed: false, targetTrusted: false).likelyStaleEntry)
+check("delivery plan skips hidTap under per-target Accessibility so EventQuarantine does not drop it",
+  GamepadEventDelivery.plan(for: GamepadEventPermission(axTrusted: true, postEventAllowed: false, targetTrusted: true))
+  == [.sessionTap, .processPid])
+check("delivery plan prefers sessionTap then processPid then hidTap under global PostEvent access",
+  GamepadEventDelivery.plan(for: GamepadEventPermission(axTrusted: true, postEventAllowed: true, targetTrusted: true))
+  == [.sessionTap, .processPid, .hidTap])
+
+// MARK: Gamepad Advanced Edit Mode (Option 1)
+
+// 1. R-side activation: Right Thumbstick & R3
+var editorR3 = GamepadAdvancedEditor()
+check("R3 ignored when not eligible or conditions empty",
+  editorR3.pressR3(eligible: false, conditionCount: 5) == .none
+  && editorR3.pressR3(eligible: true, conditionCount: 0) == .none
+  && !editorR3.isEditing)
+check("R3 enters edit mode at row 0 without stepping",
+  editorR3.pressR3(eligible: true, conditionCount: 5) == .entered(index: 0)
+  && editorR3.isEditing && editorR3.focusedIndex == 0)
+check("R3 while already editing is a no-op",
+  editorR3.pressR3(eligible: true, conditionCount: 5) == .none && editorR3.isEditing)
+
+var editorStick = GamepadAdvancedEditor()
+check("right stick within deadzone (< 0.45) does not enter edit mode",
+  editorStick.updateRightStick(y: 0.44, eligible: true, conditionCount: 5, now: t0) == .none
+  && editorStick.updateRightStick(y: -0.44, eligible: true, conditionCount: 5, now: t0 + 0.05) == .none
+  && !editorStick.isEditing)
+check("right stick down past deadzone enters edit mode and applies initial step 0 -> 1",
+  editorStick.updateRightStick(y: -0.45, eligible: true, conditionCount: 5, now: t0 + 0.10) == .entered(index: 1)
+  && editorStick.isEditing && editorStick.focusedIndex == 1)
+
+var editorStickUp = GamepadAdvancedEditor()
+check("right stick up from row 0 enters edit mode and clamps at 0",
+  editorStickUp.updateRightStick(y: 0.50, eligible: true, conditionCount: 5, now: t0) == .entered(index: 0)
+  && editorStickUp.isEditing && editorStickUp.focusedIndex == 0)
+
+// 1b. Non-advanced (compact panel) activation & loading queue
+check("canActivate allows R-side focus grab from non-advanced panel when conditions exist",
+  GamepadAdvancedEditor.canActivate(panelVisible: true, needsAccessibility: false, conditionCount: 3, appOrGameFocused: true)
+  && !GamepadAdvancedEditor.canActivate(panelVisible: true, needsAccessibility: false, conditionCount: 0, appOrGameFocused: true)
+  && !GamepadAdvancedEditor.canActivate(panelVisible: false, needsAccessibility: false, conditionCount: 3, appOrGameFocused: true)
+  && !GamepadAdvancedEditor.canActivate(panelVisible: true, needsAccessibility: true, conditionCount: 3, appOrGameFocused: true)
+  && !GamepadAdvancedEditor.canActivate(panelVisible: true, needsAccessibility: false, conditionCount: 3, appOrGameFocused: false))
+
+var compactStick = GamepadAdvancedEditor()
+let compactRareEligible = GamepadAdvancedEditor.canActivate(panelVisible: true, needsAccessibility: false, conditionCount: 4, appOrGameFocused: true)
+check("right stick activates edit mode directly from non-advanced compact panel when conditions exist",
+  compactStick.updateRightStick(y: -0.75, eligible: compactRareEligible, conditionCount: 4, now: t0) == .entered(index: 1)
+  && compactStick.isEditing && compactStick.focusedIndex == 1)
+
+var compactR3 = GamepadAdvancedEditor()
+check("R3 activates edit mode directly from non-advanced compact panel when conditions exist",
+  compactR3.pressR3(eligible: compactRareEligible, conditionCount: 4) == .entered(index: 0)
+  && compactR3.isEditing && compactR3.focusedIndex == 0)
+
+var currencyPanel = GamepadAdvancedEditor()
+let currencyEligible = GamepadAdvancedEditor.canActivate(panelVisible: true, needsAccessibility: false, conditionCount: 0, appOrGameFocused: true)
+check("R-side stays inactive on non-loading item with empty conditions (e.g. currency)",
+  !currencyEligible
+  && currencyPanel.updateRightStick(y: -0.90, eligible: true, conditionCount: 0, loading: false, now: t0) == .none
+  && currencyPanel.pressR3(eligible: true, conditionCount: 0, loading: false) == .none
+  && !currencyPanel.isEditing && !currencyPanel.wantsEditAfterLoad)
+
+var queuedStick = GamepadAdvancedEditor()
+check("right stick during loading queues edit mode without stealing focus prematurely",
+  queuedStick.updateRightStick(y: -0.80, eligible: true, conditionCount: 0, loading: true, now: t0) == .queueEnterOnLoad
+  && !queuedStick.isEditing && queuedStick.wantsEditAfterLoad
+  && queuedStick.updateRightStick(y: -0.80, eligible: true, conditionCount: 0, loading: true, now: t0 + 0.05) == .none)
+check("queued edit enters at row 0 once lookup finishes with conditions",
+  queuedStick.completePendingEnter(eligible: true, conditionCount: 5) == .entered(index: 0)
+  && queuedStick.isEditing && !queuedStick.wantsEditAfterLoad && queuedStick.focusedIndex == 0)
+
+var queuedCurrency = GamepadAdvancedEditor()
+check("R3 during loading queues edit, then cleanly ignores if item finishes with no conditions",
+  queuedCurrency.pressR3(eligible: true, conditionCount: 0, loading: true) == .queueEnterOnLoad
+  && queuedCurrency.wantsEditAfterLoad
+  && queuedCurrency.completePendingEnter(eligible: false, conditionCount: 0) == .none
+  && !queuedCurrency.isEditing && !queuedCurrency.wantsEditAfterLoad)
+
+var queuedReset = GamepadAdvancedEditor()
+_ = queuedReset.pressR3(eligible: true, conditionCount: 0, loading: true)
+queuedReset.reset()
+check("reset clears pending edit-after-load queue",
+  !queuedReset.wantsEditAfterLoad
+  && queuedReset.completePendingEnter(eligible: true, conditionCount: 5) == .none
+  && !queuedReset.isEditing)
+
+// 2. Navigation bounds, deadzone filtering, repeat throttle (0.18s), and re-center
+var nav = GamepadAdvancedEditor()
+_ = nav.pressR3(eligible: true, conditionCount: 4)
+check("initial down deflection moves immediately 0 -> 1",
+  nav.updateRightStick(y: -0.80, eligible: true, conditionCount: 4, now: t0) == .moved(index: 1)
+  && nav.focusedIndex == 1)
+check("repeat throttled before 0.18s",
+  nav.updateRightStick(y: -0.80, eligible: true, conditionCount: 4, now: t0 + 0.10) == .none
+  && nav.updateRightStick(y: -0.80, eligible: true, conditionCount: 4, now: t0 + 0.17) == .none
+  && nav.focusedIndex == 1)
+check("repeat fires at 0.18s -> index 2 and again at 0.36s -> index 3",
+  nav.updateRightStick(y: -0.80, eligible: true, conditionCount: 4, now: t0 + 0.18) == .moved(index: 2)
+  && nav.updateRightStick(y: -0.80, eligible: true, conditionCount: 4, now: t0 + 0.36) == .moved(index: 3)
+  && nav.focusedIndex == 3
+  && !nav.isSearchButtonFocused(conditionCount: 4))
+check("moving down past last condition focuses bottom search button (index == conditionCount) and clamps there",
+  nav.updateRightStick(y: -0.80, eligible: true, conditionCount: 4, now: t0 + 0.54) == .moved(index: 4)
+  && nav.focusedIndex == 4
+  && nav.isSearchButtonFocused(conditionCount: 4)
+  && nav.updateRightStick(y: -0.80, eligible: true, conditionCount: 4, now: t0 + 0.72) == .none
+  && nav.focusedIndex == 4)
+check("A while focused on bottom search button triggers search",
+  nav.pressA(conditionCount: 4) == .search)
+check("reversing direction moves up from bottom search button back to last condition (conditionCount - 1)",
+  nav.updateRightStick(y: 0.70, eligible: true, conditionCount: 4, now: t0 + 0.73) == .moved(index: 3)
+  && nav.focusedIndex == 3
+  && !nav.isSearchButtonFocused(conditionCount: 4))
+check("re-centering resets repeat timer so next deflection steps immediately",
+  nav.updateRightStick(y: 0.10, eligible: true, conditionCount: 4, now: t0 + 0.74) == .none
+  && nav.heldDirection == .neutral
+  && nav.updateRightStick(y: 0.70, eligible: true, conditionCount: 4, now: t0 + 0.75) == .moved(index: 2)
+  && nav.updateRightStick(y: 0.0, eligible: true, conditionCount: 4, now: t0 + 0.76) == .none
+  && nav.updateRightStick(y: 0.70, eligible: true, conditionCount: 4, now: t0 + 0.77) == .moved(index: 1)
+  && nav.updateRightStick(y: 0.0, eligible: true, conditionCount: 4, now: t0 + 0.78) == .none
+  && nav.updateRightStick(y: 0.70, eligible: true, conditionCount: 4, now: t0 + 0.79) == .moved(index: 0)
+  && nav.focusedIndex == 0)
+check("navigation clamps at upper bound (0)",
+  nav.updateRightStick(y: 0.70, eligible: true, conditionCount: 4, now: t0 + 1.00) == .none
+  && nav.focusedIndex == 0)
+
+// 3. Actions in edit mode: A, RB, RT (edge detection), Y, X, B
+check("A toggles currently focused condition row when not on search button",
+  nav.pressA(conditionCount: 4) == .toggleSelected(index: 0))
+check("RB triggers custom search immediately anywhere in edit mode",
+  nav.pressRB() == .search)
+check("Y tightens slack by -1",
+  nav.pressY() == .adjustSlack(-1))
+check("RT cycles slack once per trigger pull with edge detection",
+  nav.updateRightTrigger(value: 0.49, pressed: false) == .none
+  && nav.updateRightTrigger(value: 0.50, pressed: false) == .cycleSlack
+  && nav.updateRightTrigger(value: 0.90, pressed: true) == .none
+  && nav.updateRightTrigger(value: 0.40, pressed: false) == .none
+  && nav.updateRightTrigger(value: 0.20, pressed: false) == .none
+  && nav.updateRightTrigger(value: 0.60, pressed: true) == .cycleSlack)
+check("nextCycledSlack wraps cleanly 0 -> 1 -> ... -> maxSlack -> 0",
+  GamepadAdvancedEditor.nextCycledSlack(0, maxSlack: 2) == 1
+  && GamepadAdvancedEditor.nextCycledSlack(1, maxSlack: 2) == 2
+  && GamepadAdvancedEditor.nextCycledSlack(2, maxSlack: 2) == 0
+  && GamepadAdvancedEditor.nextCycledSlack(0, maxSlack: 0) == 0)
+check("X triggers custom search in edit mode", nav.pressX() == .search)
+check("B in edit mode exits and requests panel close",
+  nav.pressB() == .closePanel && !nav.isEditing && nav.focusedIndex == 0)
+check("editing buttons are no-ops when not in edit mode",
+  nav.pressA(conditionCount: 4) == .none
+  && nav.pressRB() == .none
+  && nav.pressY() == .none
+  && nav.updateRightTrigger(value: 1.0, pressed: true) == .none
+  && nav.pressX() == .none
+  && nav.pressB() == .none)
+
+// 4. L-side instant return to game (Left Thumbstick & D-Pad)
+var lReturn = GamepadAdvancedEditor()
+_ = lReturn.pressR3(eligible: true, conditionCount: 5)
+_ = lReturn.updateRightStick(y: -0.8, eligible: true, conditionCount: 5, now: t0)
+check("left stick within deadzone (hypot < 0.45) stays in edit mode",
+  lReturn.updateLeftStick(x: 0.30, y: 0.30) == .none && lReturn.isEditing)
+check("left stick past deadzone (hypot >= 0.45) exits edit mode and returns to game",
+  lReturn.updateLeftStick(x: 0.35, y: 0.35) == .returnToGame && !lReturn.isEditing)
+check("re-entering edit mode via R3 preserves valid focused index on same item",
+  lReturn.pressR3(eligible: true, conditionCount: 5) == .entered(index: 1) && lReturn.focusedIndex == 1)
+check("D-Pad direction exits edit mode and returns to game",
+  lReturn.pressDPad(up: false, down: false, left: false, right: false) == .none
+  && lReturn.isEditing
+  && lReturn.pressDPad(right: true) == .returnToGame
+  && !lReturn.isEditing)
+check("L-side inputs do nothing when not in edit mode and panel is not gamepad-focused",
+  lReturn.updateLeftStick(x: 1.0, y: 0.0) == .none
+  && lReturn.pressDPad(up: true) == .none)
+
+// 4b. L-side instant return from compact mode (including empty-condition items) when panel owns gamepad focus
+var compactFocus = GamepadAdvancedEditor()
+check("left stick within deadzone stays focused on compact gamepad panel",
+  compactFocus.updateLeftStick(x: 0.25, y: 0.25, panelFocused: true) == .none && !compactFocus.isEditing)
+check("left stick past deadzone immediately returns to game from compact gamepad panel (even with 0 conditions)",
+  compactFocus.updateLeftStick(x: -0.60, y: 0.0, panelFocused: true) == .returnToGame && !compactFocus.isEditing)
+check("D-Pad direction immediately returns to game from compact gamepad panel",
+  compactFocus.pressDPad(panelFocused: true) == .none
+  && compactFocus.pressDPad(down: true, panelFocused: true) == .returnToGame
+  && !compactFocus.isEditing)
+check("enterImmediate enters edit mode at row 0 when L3 hold opens Advanced",
+  compactFocus.enterImmediate(conditionCount: 0) == .none
+  && compactFocus.enterImmediate(conditionCount: 4) == .entered(index: 0)
+  && compactFocus.isEditing && compactFocus.focusedIndex == 0
+  && compactFocus.enterImmediate(conditionCount: 4) == .none)
+
+// 5. Slack count clamping (0...maxSlack, tighten/loosen, recalculating on condition toggle)
+var bootSlackConds = boots.flatMap { TradeQuery.similar($0) }?.conditions ?? []
+// On boots: ev (property), movement (pinned), life (pinned), evasion/deflection/cold-res/dex (loose stats).
+let initialMaxSlack = GamepadAdvancedEditor.maxSlack(for: bootSlackConds)
+let looseSelectedCount = bootSlackConds.filter { $0.selected && !$0.pinned && $0.stat != nil }.count
+check("maxSlack matches max(0, looseSelectedCount - 1)",
+  initialMaxSlack == max(0, looseSelectedCount - 1) && looseSelectedCount >= 2 && initialMaxSlack >= 1)
+check("clampSlack bounds values into 0...maxSlack",
+  GamepadAdvancedEditor.clampSlack(-1, for: bootSlackConds) == 0
+  && GamepadAdvancedEditor.clampSlack(0, for: bootSlackConds) == 0
+  && GamepadAdvancedEditor.clampSlack(initialMaxSlack, for: bootSlackConds) == initialMaxSlack
+  && GamepadAdvancedEditor.clampSlack(initialMaxSlack + 5, for: bootSlackConds) == initialMaxSlack)
+check("unique items always have maxSlack == 0",
+  GamepadAdvancedEditor.maxSlack(for: flame.choices.map { var c = $0; c.selected = true; return c }, isUnique: true) == 0)
+
+// Item with automatic.slack == 0 but 2 loose selected stats can still loosen to slack = 1
+let twoModRing = gear("戒指", "+80最大生命\n+30%火焰抗性")
+let twoModAuto = twoModRing.flatMap { TradeQuery.similar($0) }
+let twoModConds = twoModAuto?.conditions ?? []
+check("item starting at automatic.slack == 0 still allows customSlack up to maxSlack == 1",
+  twoModAuto?.slack == 0
+  && GamepadAdvancedEditor.maxSlack(for: twoModConds) == 1
+  && twoModRing.flatMap { TradeQuery.custom($0, conditions: twoModConds, looseness: 0, slack: 1) }?.slack == 1)
+
+// Toggling loose conditions recalculates maxSlack and clamps customSlack cleanly
+var toggledConds = bootSlackConds
+var simulatedSlack = GamepadAdvancedEditor.maxSlack(for: toggledConds)
+for idx in toggledConds.indices where toggledConds[idx].selected && !toggledConds[idx].pinned && toggledConds[idx].stat != nil {
+  toggledConds[idx].selected = false
+  simulatedSlack = GamepadAdvancedEditor.clampSlack(simulatedSlack, for: toggledConds)
+  break
+}
+check("toggling off a loose condition reduces maxSlack and clamps customSlack",
+  GamepadAdvancedEditor.maxSlack(for: toggledConds) == max(0, initialMaxSlack - 1)
+  && simulatedSlack == GamepadAdvancedEditor.maxSlack(for: toggledConds))
+for idx in toggledConds.indices where toggledConds[idx].selected && !toggledConds[idx].pinned && toggledConds[idx].stat != nil {
+  toggledConds[idx].selected = false
+}
+check("deselecting all loose conditions clamps slack to 0",
+  GamepadAdvancedEditor.maxSlack(for: toggledConds) == 0
+  && GamepadAdvancedEditor.clampSlack(2, for: toggledConds) == 0)
+
+// 6. Reset / hide / eligibility loss cleanup
+var cleanup = GamepadAdvancedEditor()
+_ = cleanup.pressR3(eligible: true, conditionCount: 5)
+_ = cleanup.updateRightStick(y: -0.9, eligible: true, conditionCount: 5, now: t0)
+cleanup.syncConditionCount(2)
+check("syncConditionCount keeps valid focused index safely", cleanup.focusedIndex == 1 && cleanup.isEditing)
+_ = cleanup.updateRightStick(y: -0.9, eligible: true, conditionCount: 2, now: t0 + 0.20)
+check("syncConditionCount clamps search button index to new count",
+  cleanup.focusedIndex == 2 && { cleanup.syncConditionCount(1); return cleanup.focusedIndex == 1 && cleanup.isSearchButtonFocused(conditionCount: 1) }())
+cleanup.syncConditionCount(0)
+check("syncConditionCount(0) resets edit mode cleanly", !cleanup.isEditing && cleanup.focusedIndex == 0)
+_ = cleanup.pressR3(eligible: true, conditionCount: 5)
+_ = cleanup.updateRightStick(y: -0.9, eligible: true, conditionCount: 5, now: t0 + 1)
+check("losing eligibility exits edit mode",
+  cleanup.updateRightStick(y: -0.9, eligible: false, conditionCount: 5, now: t0 + 2) == .none
+  && !cleanup.isEditing)
+_ = cleanup.pressR3(eligible: true, conditionCount: 5)
+cleanup.reset()
+check("reset clears editing state, index, direction, and trigger latch",
+  !cleanup.isEditing && cleanup.focusedIndex == 0 && cleanup.heldDirection == .neutral)
 
 // MARK: Waystones
 

@@ -142,6 +142,173 @@ enum GameInstallFinder {
     default: return .ask
     }
   }
+
+  static func defaultSteamAppPath(home: String = GameInstallFinder.home) -> String {
+    home + "/Library/Application Support/Steam/steamapps/common/Path of Exile 2/PathOfExileClient.app"
+  }
+
+  static func defaultStandaloneAppPath(home: String = GameInstallFinder.home) -> String {
+    home + "/Library/Application Support/Path of Exile 2/Path of Exile 2.app"
+  }
+
+  static let applicationsStandaloneAppPath = "/Applications/Path of Exile 2.app"
+
+  /// Resolves the exact Path of Exile 2 `.app` path(s) to show in the gamepad Accessibility setup guide.
+  static func resolveGamepadGamePaths(
+    installs: [GameInstall],
+    current: GameInstall?,
+    home: String = GameInstallFinder.home,
+    fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+  ) -> GamepadGamePathResolution {
+    let defaultSteamApp = defaultSteamAppPath(home: home)
+    let defaultStandaloneApp = defaultStandaloneAppPath(home: home)
+
+    let steamInstall = (current?.edition == .steam ? current : nil)
+      ?? installs.first(where: { $0.edition == .steam })
+    let standaloneInstall = (current?.edition == .standalone ? current : nil)
+      ?? installs.first(where: { $0.edition == .standalone })
+
+    let steamCandidate: (path: String, exists: Bool)? = {
+      if let steamInstall {
+        let app = steamInstall.path + "/PathOfExileClient.app"
+        return (app, fileExists(app))
+      }
+      if fileExists(defaultSteamApp) {
+        return (defaultSteamApp, true)
+      }
+      return nil
+    }()
+
+    let standaloneCandidate: (path: String, exists: Bool, note: String?)? = {
+      let hasApplicationsApp = fileExists(applicationsStandaloneAppPath)
+      if let standaloneInstall {
+        let installApp = standaloneInstall.path + "/Path of Exile 2.app"
+        if fileExists(installApp) {
+          let note = hasApplicationsApp && installApp != applicationsStandaloneAppPath
+            ? "以本啟動器開啟官網版時，實際執行的是上方主程式；若曾直接從 /Applications 開啟，系統也可能會列出 /Applications/Path of Exile 2.app。"
+            : nil
+          return (installApp, true, note)
+        }
+        if hasApplicationsApp {
+          return (applicationsStandaloneAppPath, true, nil)
+        }
+        return (installApp, false, nil)
+      }
+      if fileExists(defaultStandaloneApp) {
+        let note = hasApplicationsApp
+          ? "以本啟動器開啟官網版時，實際執行的是上方主程式；若曾直接從 /Applications 開啟，系統也可能會列出 /Applications/Path of Exile 2.app。"
+          : nil
+        return (defaultStandaloneApp, true, note)
+      }
+      if hasApplicationsApp {
+        return (applicationsStandaloneAppPath, true, nil)
+      }
+      return nil
+    }()
+
+    let steamNote = "請務必選擇 Steam 資料夾內的 PathOfExileClient.app，不要選 Steam.app 或 /Applications/Path of Exile 2.app。"
+
+    switch (steamCandidate, standaloneCandidate) {
+    case let (steam?, nil):
+      let entry = GameAppPathEntry(
+        edition: .steam,
+        appPath: steam.path,
+        exists: steam.exists,
+        isPrimary: true,
+        alternatePathNote: steamNote
+      )
+      return GamepadGamePathResolution(summary: .steamOnly, entries: [entry])
+
+    case let (nil, standalone?):
+      let entry = GameAppPathEntry(
+        edition: .standalone,
+        appPath: standalone.path,
+        exists: standalone.exists,
+        isPrimary: true,
+        alternatePathNote: standalone.note
+      )
+      return GamepadGamePathResolution(summary: .standaloneOnly, entries: [entry])
+
+    case let (steam?, standalone?):
+      let primary = current?.edition
+      let steamEntry = GameAppPathEntry(
+        edition: .steam,
+        appPath: steam.path,
+        exists: steam.exists,
+        isPrimary: primary == .steam,
+        alternatePathNote: steamNote
+      )
+      let standaloneEntry = GameAppPathEntry(
+        edition: .standalone,
+        appPath: standalone.path,
+        exists: standalone.exists,
+        isPrimary: primary == .standalone,
+        alternatePathNote: standalone.note
+      )
+      let ordered = primary == .standalone ? [standaloneEntry, steamEntry] : [steamEntry, standaloneEntry]
+      return GamepadGamePathResolution(summary: .both(primary: primary), entries: ordered)
+
+    case (nil, nil):
+      let steamDefault = GameAppPathEntry(
+        edition: .steam,
+        appPath: defaultSteamApp,
+        exists: false,
+        isPrimary: false,
+        alternatePathNote: steamNote
+      )
+      let standaloneDefault = GameAppPathEntry(
+        edition: .standalone,
+        appPath: defaultStandaloneApp,
+        exists: false,
+        isPrimary: false,
+        alternatePathNote: "官網版也可能位於 /Applications/Path of Exile 2.app。"
+      )
+      return GamepadGamePathResolution(summary: .neither, entries: [steamDefault, standaloneDefault])
+    }
+  }
+}
+
+struct GameAppPathEntry: Equatable, Identifiable {
+  let edition: GameInstall.Edition
+  let appPath: String
+  let exists: Bool
+  let isPrimary: Bool
+  let alternatePathNote: String?
+
+  var id: String { "\(edition.rawValue):\(appPath)" }
+  var editionTitle: String { edition == .steam ? "Steam 版" : "官網版（獨立版）" }
+}
+
+struct GamepadGamePathResolution: Equatable {
+  enum DetectionSummary: Equatable {
+    case steamOnly
+    case standaloneOnly
+    case both(primary: GameInstall.Edition?)
+    case neither
+  }
+
+  let summary: DetectionSummary
+  let entries: [GameAppPathEntry]
+
+  var primaryEntry: GameAppPathEntry? {
+    entries.first(where: \.isPrimary) ?? entries.first
+  }
+
+  var headline: String {
+    switch summary {
+    case .steamOnly:
+      return "偵測到 Steam 版"
+    case .standaloneOnly:
+      return "偵測到官網版（獨立版）"
+    case .both(let primary):
+      if let primary {
+        return "同時偵測到 Steam 版與官網版（目前版本：\(primary.label)）"
+      }
+      return "同時偵測到 Steam 版與官網版"
+    case .neither:
+      return "尚未偵測到 Path of Exile 2（顯示標準預設路徑）"
+    }
+  }
 }
 
 @MainActor
